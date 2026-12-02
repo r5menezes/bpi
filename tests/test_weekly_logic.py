@@ -71,6 +71,14 @@ def test_kpis_e_relatorio():
     assert "Sem resposta ao pedido." in md and "[Entregue com atraso]" in md
 
 
+def test_relatorio_converte_horario_para_o_fuso_do_workspace():
+    entries = [L.Entry("Priya", "Comercial", "web", L.SubmissionStatus.SUBMITTED,
+                       "Fechei.", sp(27, 11, 5))]
+    md = L.render_markdown(WEEK, 1, entries, "America/Sao_Paulo")
+    assert "27/11 11:05" in md          # e não 14:05 UTC
+    assert "27/11 14:05" not in md
+
+
 def test_versao_executiva_nao_inventa_numeros():
     ex = L.draft_executive_fallback(_entries())
     assert ex["kpis"]["submitted"] == 4

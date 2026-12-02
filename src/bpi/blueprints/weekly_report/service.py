@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 
+from bpi import llm
 from bpi.blueprints.weekly_report import logic as L
 from bpi.core import audit, queue
 from bpi.core.outbox import queue_message
@@ -17,6 +18,11 @@ from bpi.core.workspaces import Forbidden, member_role
 from bpi.db import J, workspace_tx
 
 ACTION_PUBLISH = "publish_weekly_report"
+
+# Limites alinhados ao formulário e ao banco (checkin_response).
+MAX_ANSWER_CHARS = 3000
+MAX_ATTENTION_CHARS = 500
+MAX_TEXT_CHARS = 10000
 
 
 class NotFound(Exception):
@@ -59,6 +65,8 @@ def start_cycle(
         params = L.WeeklyParams.model_validate(cfg["params"])
         sched = L.build_schedule(week_start, _tz(conn), params)
         key = L.idempotency_key(str(workspace_id), L.BLUEPRINT_ID, week_start)
+        # Serializa a abertura por workspace+semana: evita run_number duplicado.
+        conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (key,))
 
         run_number = conn.execute(
             "select coalesce(max(r.run_number), 0) + 1 as n from workflow_run r"
@@ -199,12 +207,24 @@ def record_response(
         questions = ctx["questions"]
         if len(answers) != len(questions):
             raise ValueError("Número de respostas diferente do número de perguntas.")
-        pairs = [{"question": q, "answer": a.strip()} for q, a in zip(questions, answers)]
+        cleaned = [str(a).strip() for a in answers]
+        if any(len(a) > MAX_ANSWER_CHARS for a in cleaned):
+            raise ValueError(f"Cada resposta pode ter no máximo {MAX_ANSWER_CHARS} caracteres.")
+        pairs = [{"question": q, "answer": a} for q, a in zip(questions, cleaned)]
         if not any(p["answer"] for p in pairs):
             raise ValueError("Responda pelo menos uma pergunta.")
         # Texto preservado nas palavras da pessoa; só concatenamos com as perguntas.
         text = "\n".join(f"{p['question']} {p['answer']}" for p in pairs if p["answer"])
+        if len(text) > MAX_TEXT_CHARS:
+            raise ValueError(
+                f"O conjunto das respostas passou de {MAX_TEXT_CHARS} caracteres; "
+                "reduza o texto e envie novamente."
+            )
         attention = (attention_item or "").strip() or None
+        if attention and len(attention) > MAX_ATTENTION_CHARS:
+            raise ValueError(
+                f"O item de atenção pode ter no máximo {MAX_ATTENTION_CHARS} caracteres."
+            )
         resp_id = conn.execute(
             "insert into checkin_response (workspace_id, request_id, received_at, channel, answers, text,"
             " attention_item) values (%s, %s, %s, %s, %s, %s, %s) returning id",
@@ -260,13 +280,17 @@ def compile_cycle(conn: psycopg.Connection, workspace_id: uuid.UUID, run_id: uui
             for r in rows
         ]
         entries = L.order_entries(entries, params.workstream_order)
+        executive = L.draft_executive_fallback(entries) if params.executive_version else None
+        if executive is not None:
+            # O LLM só reescreve a redação; números/listas continuam determinísticos.
+            executive = llm.refine_executive(executive)
         content = {
             "week_start": cycle["week_start"].isoformat(),
             "run_number": run["run_number"],
             "kpis": L.kpis(entries),
             "entries": [e.to_dict() for e in entries],
-            "markdown": L.render_markdown(cycle["week_start"], run["run_number"], entries),
-            "executive": L.draft_executive_fallback(entries) if params.executive_version else None,
+            "markdown": L.render_markdown(cycle["week_start"], run["run_number"], entries, _tz(conn)),
+            "executive": executive,
         }
         art_id = conn.execute(
             "insert into artifact (workspace_id, run_id, kind, content) values (%s, %s, 'team_report', %s)"
@@ -348,6 +372,10 @@ def _decide(
         allowed = appr["approval_policy"].get("approver_roles", ["admin", "gestor"])
         if member is None or member[1] not in allowed:
             raise Forbidden("Seu papel não permite aprovar este relatório.")
+        params = L.WeeklyParams.model_validate(appr["params"])
+        approvers = {e.strip().lower() for e in params.approver_emails}
+        if approvers and actor_email.strip().lower() not in approvers:
+            raise Forbidden("Você não está na lista de aprovadores deste relatório.")
         if appr["status"] != "pending":
             raise InvalidState(f"Aprovação já decidida ({appr['status']}).")
 
@@ -369,7 +397,6 @@ def _decide(
         conn.execute("update workflow_run set status = 'approved' where id = %s", (run_id,))
         conn.execute("update artifact set published = true, published_at = %s where id = %s", (now, art_id))
         conn.execute("update workflow_run set status = 'published', finished_at = %s where id = %s", (now, run_id))
-        params = L.WeeklyParams.model_validate(appr["params"])
         link = f"{base_url()}/w/{workspace_id}/board"
         for email in params.recipients:
             queue_message(conn, workspace_id, email, "Relatório semanal da equipe",

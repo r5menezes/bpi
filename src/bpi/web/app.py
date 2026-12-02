@@ -1,15 +1,19 @@
 """API/Web (FastAPI + Jinja). PT-BR.
 
 Rotas S1:
-  GET  /health
+  GET  /health                         liveness
+  GET  /health/ready                   readiness (checa o banco)
+  GET  /login                          formulário de login local
+  POST /login                          autentica e abre sessão
+  POST /logout                         encerra a sessão
   GET  /c/{token}                      formulário privado de check-in (link enviado a cada pessoa)
   POST /c/{token}                      registra a resposta
   GET  /w/{ws}/board[?week=AAAA-MM-DD] painel com histórico (somente semanas aprovadas)
-  GET  /w/{ws}/approvals               fila de aprovação (requer login)
-  POST /w/{ws}/approvals/{id}          aprovar / devolver
+  GET  /w/{ws}/approvals               fila de aprovação (requer login + vínculo)
+  POST /w/{ws}/approvals/{id}          aprovar / devolver (requer login + papel)
 
-Autenticação: a S2 integra Supabase Auth (JWT). Até lá, só em desenvolvimento
-(BPI_DEV_AUTH=1) o usuário é informado pelo cabeçalho/campo X-User-Email.
+Autenticação: local (e-mail + senha + sessão). `BPI_DEV_AUTH=1` mantém o atalho
+de desenvolvimento por X-User-Email/cookie, bloqueado quando BPI_ENV=production.
 """
 from __future__ import annotations
 
@@ -26,11 +30,32 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from bpi.blueprints.weekly_report import service as weekly
+from bpi.core import workspaces
 from bpi.core.workspaces import Forbidden
 from bpi.db import connect
+from bpi.web import auth
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 app = FastAPI(title="BPI — agentes operacionais", docs_url=None, redoc_url=None)
+
+if os.environ.get("BPI_ENV", "").lower() == "production" and os.environ.get("BPI_DEV_AUTH") == "1":
+    raise RuntimeError("BPI_DEV_AUTH=1 não é permitido com BPI_ENV=production.")
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "form-action 'self'; frame-ancestors 'none'; base-uri 'self'",
+    )
+    if _cookie_secure():
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 
 def get_conn() -> Iterator[psycopg.Connection]:
@@ -49,23 +74,54 @@ def _dev_auth_enabled() -> bool:
     return os.environ.get("BPI_DEV_AUTH") == "1"
 
 
-def current_user(request: Request, x_user_email: str | None = Header(default=None)) -> str:
-    if not _dev_auth_enabled():
-        raise HTTPException(401, "Autenticação ainda não configurada (Supabase Auth na S2).")
-    email = x_user_email or request.cookies.get("bpi_dev_user")
-    if not email:
-        raise HTTPException(401, "Modo desenvolvimento: acesse /dev/login?email=... ou envie X-User-Email.")
-    return email.strip().lower()
+def _cookie_secure() -> bool:
+    return os.environ.get("BPI_ENV", "").lower() == "production"
 
 
-@app.get("/dev/login")
-def dev_login(email: str, next: str = "/health"):
-    """Somente desenvolvimento: define o usuário por cookie. Desativado sem BPI_DEV_AUTH=1."""
-    if not _dev_auth_enabled() or not next.startswith("/"):
-        raise HTTPException(404)
-    resp = RedirectResponse(next, status_code=303)
-    resp.set_cookie("bpi_dev_user", email.strip().lower(), httponly=True, samesite="lax")
-    return resp
+def _safe_next(next_url: str | None, default: str = "/health") -> str:
+    """Evita open redirect: só caminhos internos absolutos."""
+    if not next_url or not next_url.startswith("/") or next_url.startswith("//"):
+        return default
+    return next_url
+
+
+def current_identity(
+    request: Request,
+    x_user_email: str | None = Header(default=None),
+    conn: psycopg.Connection = Depends(get_conn),
+) -> dict[str, object]:
+    """Identidade da requisição: sessão local ou atalho de desenvolvimento."""
+    if _dev_auth_enabled():
+        email = x_user_email or request.cookies.get("bpi_dev_user")
+        if email:
+            return {"email": email.strip().lower(), "csrf": None, "dev": True, "name": email}
+
+    session = auth.get_session(conn, request.cookies.get(auth.SESSION_COOKIE, ""))
+    if session is not None:
+        return {
+            "email": session["email"],
+            "csrf": session["csrf_token"],
+            "dev": False,
+            "name": session["name"],
+        }
+    raise HTTPException(401, "Faça login para continuar.")
+
+
+def current_user(identity: dict[str, object] = Depends(current_identity)) -> str:
+    return str(identity["email"])
+
+
+def require_csrf(identity: dict[str, object], received: str | None) -> None:
+    """POST autenticado por sessão exige o token CSRF da própria sessão."""
+    if identity.get("dev"):
+        return  # atalho de desenvolvimento: sem sessão, logo sem CSRF
+    if not auth.csrf_ok(str(identity.get("csrf") or ""), received):
+        raise HTTPException(403, "Sessão expirada ou token CSRF inválido. Entre novamente.")
+
+
+def _require_member(conn: psycopg.Connection, workspace_id: uuid.UUID, email: str) -> None:
+    if not workspaces.has_role(conn, workspace_id, email, set(workspaces.ROLES)):
+        raise HTTPException(403, "Você não participa deste workspace.")
 
 
 def _fmt(dt: datetime | str | None, tz: str) -> str:
@@ -76,9 +132,84 @@ def _fmt(dt: datetime | str | None, tz: str) -> str:
     return dt.astimezone(ZoneInfo(tz)).strftime("%d/%m %H:%M")
 
 
+# ----------------------------------------------------------------------------
+# Saúde
+# ----------------------------------------------------------------------------
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/health/ready")
+def health_ready(conn: psycopg.Connection = Depends(get_conn)) -> dict[str, str]:
+    conn.execute("select 1")
+    return {"status": "ready"}
+
+
+# ----------------------------------------------------------------------------
+# Login / logout
+# ----------------------------------------------------------------------------
+@app.get("/login", response_class=HTMLResponse)
+def login_form(request: Request, next: str = "/health"):
+    return templates.TemplateResponse(
+        request, "login.html", {"next": _safe_next(next), "error": None}
+    )
+
+
+@app.post("/login", response_class=HTMLResponse)
+def login_submit(
+    request: Request,
+    email: str = Form(...),
+    password: str = Form(...),
+    next: str = Form(default="/health"),
+    conn: psycopg.Connection = Depends(get_conn),
+):
+    user = auth.authenticate(conn, email, password)
+    if user is None:
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {"next": _safe_next(next), "error": "E-mail ou senha inválidos."},
+            status_code=401,
+        )
+    ip = request.client.host if request.client else None
+    token, _csrf = auth.create_session(conn, user["id"], ip)
+    resp = RedirectResponse(_safe_next(next), status_code=303)
+    resp.set_cookie(
+        auth.SESSION_COOKIE,
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=_cookie_secure(),
+        max_age=int(auth.SESSION_TTL.total_seconds()),
+    )
+    return resp
+
+
+@app.post("/logout")
+def logout(
+    request: Request,
+    csrf: str = Form(default="", alias="_csrf"),
+    identity: dict[str, object] = Depends(current_identity),
+    conn: psycopg.Connection = Depends(get_conn),
+):
+    require_csrf(identity, csrf)
+    auth.delete_session(conn, request.cookies.get(auth.SESSION_COOKIE, ""))
+    resp = RedirectResponse("/login", status_code=303)
+    resp.delete_cookie(auth.SESSION_COOKIE)
+    return resp
+
+
+# ----------------------------------------------------------------------------
+# Atalho de desenvolvimento (desligado em produção)
+# ----------------------------------------------------------------------------
+@app.get("/dev/login")
+def dev_login(email: str, next: str = "/health"):
+    if not _dev_auth_enabled() or not next.startswith("/") or next.startswith("//"):
+        raise HTTPException(404)
+    resp = RedirectResponse(next, status_code=303)
+    resp.set_cookie("bpi_dev_user", email.strip().lower(), httponly=True, samesite="lax")
+    return resp
 
 
 # ----------------------------------------------------------------------------
@@ -131,20 +262,29 @@ def board_page(request: Request, workspace_id: uuid.UUID, week: str | None = Non
 
 
 # ----------------------------------------------------------------------------
-# Aprovações
+# Aprovações (login + vínculo com o workspace)
 # ----------------------------------------------------------------------------
 @app.get("/w/{workspace_id}/approvals", response_class=HTMLResponse)
-def approvals_page(request: Request, workspace_id: uuid.UUID, user: str = Depends(current_user),
+def approvals_page(request: Request, workspace_id: uuid.UUID,
+                   identity: dict[str, object] = Depends(current_identity),
                    conn: psycopg.Connection = Depends(get_conn)):
+    _require_member(conn, workspace_id, str(identity["email"]))
     return templates.TemplateResponse(request, "approvals.html", {
-        "items": weekly.pending_approvals(conn, workspace_id), "workspace_id": workspace_id, "user": user,
+        "items": weekly.pending_approvals(conn, workspace_id),
+        "workspace_id": workspace_id,
+        "user": identity["email"],
+        "csrf": identity.get("csrf") or "",
     })
 
 
 @app.post("/w/{workspace_id}/approvals/{approval_id}")
 def approvals_decide(workspace_id: uuid.UUID, approval_id: uuid.UUID, decision: str = Form(...),
-                     comment: str = Form(default=""), user: str = Depends(current_user),
+                     comment: str = Form(default=""), csrf: str = Form(default="", alias="_csrf"),
+                     identity: dict[str, object] = Depends(current_identity),
                      conn: psycopg.Connection = Depends(get_conn)):
+    require_csrf(identity, csrf)
+    user = str(identity["email"])
+    _require_member(conn, workspace_id, user)
     if decision not in ("approve", "reject"):
         raise HTTPException(400, "Decisão inválida.")
     try:

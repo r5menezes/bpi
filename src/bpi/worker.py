@@ -2,8 +2,8 @@
 
 Uso:  python -m bpi.worker
 Observação: o worker lê configurações de todos os workspaces (operação de sistema).
-Em produção, conecte com um papel que tenha BYPASSRLS apenas para essas consultas,
-ou com o dono das tabelas; o trabalho de cada job roda sempre em workspace_tx (RLS).
+Em produção, use `BPI_WORKER_DATABASE_URL` com o papel `bpi_worker` (BYPASSRLS e
+acesso a `job`); o trabalho de cada job roda sempre em workspace_tx (SET ROLE bpi_app).
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import psycopg
 from bpi.blueprints.weekly_report import logic as WL
 from bpi.blueprints.weekly_report import service as weekly
 from bpi.core import queue
-from bpi.db import connect
+from bpi.db import worker_connect
 
 log = logging.getLogger("bpi.worker")
 
@@ -47,13 +47,17 @@ def tick_schedules(conn: psycopg.Connection, now: datetime) -> int:
     ).fetchall()
     started = 0
     for r in rows:
-        local_now = now.astimezone(ZoneInfo(r["timezone"]))
-        week_start = WL.week_start_of(local_now.date())
-        params = WL.WeeklyParams.model_validate(r["params"])
-        if now >= WL.build_schedule(week_start, r["timezone"], params).deadline_at:
-            continue
-        weekly.start_cycle(conn, r["workspace_id"], week_start)
-        started += 1
+        # Um workspace com configuração inválida não pode derrubar o agendador.
+        try:
+            local_now = now.astimezone(ZoneInfo(r["timezone"]))
+            week_start = WL.week_start_of(local_now.date())
+            params = WL.WeeklyParams.model_validate(r["params"])
+            if now >= WL.build_schedule(week_start, r["timezone"], params).deadline_at:
+                continue
+            weekly.start_cycle(conn, r["workspace_id"], week_start)
+            started += 1
+        except Exception:  # noqa: BLE001
+            log.exception("falha ao agendar workspace %s", r["workspace_id"])
     return started
 
 
@@ -77,13 +81,24 @@ def run_once(conn: psycopg.Connection, now: datetime, worker_id: str = "worker")
 def main() -> None:
     logging.basicConfig(level=os.environ.get("BPI_LOG_LEVEL", "INFO"))
     worker_id = f"{socket.gethostname()}:{os.getpid()}"
-    with connect() as conn:
+    with worker_connect() as conn:
+        priv = conn.execute(
+            "select rolsuper or rolbypassrls as ok from pg_roles where rolname = current_user"
+        ).fetchone()
+        if not priv or not priv["ok"]:
+            raise SystemExit(
+                "O worker precisa de um papel com BYPASSRLS (ex.: bpi_worker como LOGIN). "
+                "Configure BPI_WORKER_DATABASE_URL."
+            )
         last_tick = 0.0
         while True:
             now = utcnow()
             if time.monotonic() - last_tick > 60:
-                queue.recover_stale(conn, now)
-                tick_schedules(conn, now)
+                try:
+                    queue.recover_stale(conn, now)
+                    tick_schedules(conn, now)
+                except Exception:  # noqa: BLE001 — o loop do worker não pode morrer
+                    log.exception("falha no tick do worker")
                 last_tick = time.monotonic()
             while run_once(conn, utcnow(), worker_id):
                 pass

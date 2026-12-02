@@ -14,8 +14,10 @@ calcula (em código) e redige; nada sai para ninguém antes da aprovação do ge
 | Fila de jobs no Postgres (`SKIP LOCKED`, retry exponencial, DLQ, recuperação de travados) | ✅ testado |
 | Aprovação obrigatória, auditoria imutável (privilégio + gatilho), evidência com hash, outbox | ✅ testado |
 | Blueprint 3.1 Relatório semanal: pedido → lembrete → resposta pelo link → compilação em ordem fixa → aprovação → painel com histórico | ✅ testado |
-| Versão executiva | ⚙️ por regras (LLM na S2, mesmo schema) |
-| Login (Supabase Auth), envio real de e-mail (outbox → provedor) | ⏳ S2 |
+| Login local (e-mail + senha argon2, sessão HttpOnly, CSRF) e checagem de vínculo com o workspace | ✅ |
+| Papéis de banco separados: `bpi_app` (RLS) e `bpi_worker` (BYPASSRLS, só fila) | ✅ |
+| Versão executiva | ⚙️ regras por padrão; Ollama opcional (mesmo schema) |
+| Envio real de e-mail (outbox → provedor) | ⏳ S2 |
 | 3.5 Campanha · 3.3 Contratos e pagamentos · 3.4 Coleções · 3.2 Book da diretoria · Grant Radar | ⏳ roadmap |
 
 ## Rodar localmente
@@ -26,24 +28,64 @@ pip install -e ".[dev]"
 docker compose up -d                      # Postgres 16 + pgvector
 cp .env.example .env && export $(grep -v '^#' .env | xargs)
 python -m bpi.migrate
-python scripts/seed_demo.py               # workspace demo com 1 semana aprovada + 1 em revisão
-uvicorn bpi.web.app:app --reload          # http://localhost:8000
+python scripts/seed_demo.py               # workspace demo + senha do gestor
+uvicorn bpi.web.app:app --reload          # http://localhost:8000/login
 python -m bpi.worker                      # outro terminal: agendador + jobs
 ```
 
-Testes (usam um banco **descartável**; o schema é recriado a cada teste):
+O seed imprime o workspace e a senha (`BPI_DEMO_PASSWORD`, padrão `demo1234`). Para criar
+usuários reais:
+
+```bash
+python scripts/create_user.py gestor@empresa.com "Maria" --workspace "Empresa X" --role gestor
+python scripts/set_password.py gestor@empresa.com       # trocar a senha depois
+```
+
+Testes (usam um banco **descartável** terminado em `_test`; o schema é recriado a cada teste):
 
 ```bash
 BPI_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/bpi_test pytest -q
 ```
 
+## Papéis de banco
+
+| Papel | Para quê | Acesso |
+|---|---|---|
+| Dono das tabelas / superuser | migrações, seed, scripts administrativos | tudo |
+| `bpi_app` | dentro de `workspace_tx`, em toda transação de negócio | só o workspace do contexto (RLS); **sem** `app_user`/`job` diretos |
+| `bpi_worker` | processo `python -m bpi.worker` | `BYPASSRLS` + fila `job`; cada job roda com `SET LOCAL ROLE bpi_app` |
+
+`BYPASSRLS` é atributo de papel e **não** é herdado por membership. Em produção, torne o
+próprio `bpi_worker` um login (ou crie um login com `BYPASSRLS` e `SET ROLE bpi_worker`):
+
+```sql
+alter role bpi_worker login password '...';
+```
+
+Aponte `BPI_WORKER_DATABASE_URL` para esse login. A aplicação web pode usar o dono das
+tabelas em desenvolvimento; em produção, um login membro de `bpi_app` (o `SET LOCAL ROLE`
+garante o RLS de qualquer forma). Migrações, seed e scripts administrativos usam o dono.
+
+## LLM opcional (Ollama)
+
+```bash
+ollama pull qwen2.5:3b
+export BPI_LLM_PROVIDER=ollama
+export BPI_OLLAMA_MODEL=qwen2.5:3b
+```
+
+O LLM **só reescreve o `summary`** da versão executiva. Números, prazos, decisões e lacunas
+continuam vindo de `logic.py`. Se o Ollama cair, estourar timeout, devolver JSON inválido ou
+introduzir um número que não estava no resumo original, o relatório usa o texto determinístico.
+
 ## Estrutura
 
 ```
-migrations/                 SQL versionado (RLS, papéis, auditoria, fila)
+migrations/                 SQL versionado (RLS, papéis, auditoria, fila, auth)
 src/bpi/core/               auditoria, outbox, fila, workspaces/papéis
 src/bpi/blueprints/<bp>/    logic.py (regras puras) + service.py (orquestração com banco)
-src/bpi/web/                FastAPI + templates (PT-BR, tema claro/escuro)
+src/bpi/web/                FastAPI + Jinja + auth local (PT-BR, tema claro/escuro)
+src/bpi/llm.py              adapter Ollama com fallback e guarda de números
 src/bpi/worker.py           agendador semanal + executor de jobs
 ```
 
@@ -52,5 +94,5 @@ src/bpi/worker.py           agendador semanal + executor de jobs
 - **Números e prazos em código** (`logic.py`), nunca no LLM.
 - **Toda ação externa passa pelo outbox** e por uma `approval_request`.
 - **Toda transação de negócio roda em `workspace_tx`** (`SET LOCAL ROLE bpi_app` + `app.workspace_id`).
-- O worker lê configurações de todos os workspaces: em produção use um papel com `BYPASSRLS` só para isso.
-- `BPI_DEV_AUTH=1` habilita login por cookie (`/dev/login`) **apenas em desenvolvimento**.
+- O worker lê configurações de todos os workspaces com `bpi_worker`; o trabalho de cada job roda em `workspace_tx`.
+- `BPI_DEV_AUTH=1` habilita o atalho `/dev/login` **apenas em desenvolvimento**; com `BPI_ENV=production` a aplicação recusa iniciar.

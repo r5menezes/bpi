@@ -20,11 +20,13 @@ def enqueue(
     dedupe_key: str | None = None,
     max_attempts: int = 5,
 ) -> int | None:
-    """Agenda um job. Com dedupe_key repetida, não cria duplicata (retorna None)."""
+    """Agenda um job. Com dedupe_key repetida, não cria duplicata (retorna None).
+
+    Usa `enqueue_job` (SECURITY DEFINER): a aplicação não recebe acesso direto à
+    tabela `job`; o worker é o único papel que a lê.
+    """
     row = conn.execute(
-        "insert into job (workspace_id, kind, payload, run_at, dedupe_key, max_attempts)"
-        " values (%s, %s, %s, %s, %s, %s)"
-        " on conflict (dedupe_key) do nothing returning id",
+        "select enqueue_job(%s, %s, %s, %s, %s, %s) as id",
         (workspace_id, kind, J(payload), run_at, dedupe_key, max_attempts),
     ).fetchone()
     return row["id"] if row else None

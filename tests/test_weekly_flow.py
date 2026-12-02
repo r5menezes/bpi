@@ -102,6 +102,18 @@ def test_agendador_espera_proxima_semana_se_prazo_passou(conn, workspace):
     assert worker.tick_schedules(conn, sp(30, 10)) == 1       # segunda seguinte abre nova rodada
 
 
+def test_aprovador_precisa_estar_na_lista_do_relatorio(conn, workspace):
+    from bpi.core.workspaces import add_member
+
+    add_member(conn, workspace, "outro-gestor@exemplo.com.br", "Outro Gestor", "gestor")
+    worker.tick_schedules(conn, sp(23, 10))
+    drain(conn, sp(30, 8))
+    appr = weekly.pending_approvals(conn, workspace)[0]
+    with pytest.raises(Forbidden):
+        weekly.decide(conn, workspace, appr["id"], "outro-gestor@exemplo.com.br", True, sp(30, 9))
+    assert weekly.decide(conn, workspace, appr["id"], "gestor@exemplo.com.br", True, sp(30, 9)) == "approved"
+
+
 def test_token_invalido_e_resposta_vazia(conn, workspace):
     worker.tick_schedules(conn, sp(23, 10))
     with pytest.raises(weekly.NotFound):
@@ -111,6 +123,10 @@ def test_token_invalido_e_resposta_vazia(conn, workspace):
         weekly.record_response(conn, tk["Mia"], ["", " ", ""], None, sp(27, 9))
     with pytest.raises(ValueError):
         weekly.record_response(conn, tk["Mia"], ["só uma"], None, sp(27, 9))
+    with pytest.raises(ValueError):
+        weekly.record_response(conn, tk["Mia"], ["x" * 3001, "", ""], None, sp(27, 9))
+    with pytest.raises(ValueError):
+        weekly.record_response(conn, tk["Mia"], answer("ok"), "a" * 501, sp(27, 9))
 
 
 def test_ultima_resposta_prevalece(conn, workspace):

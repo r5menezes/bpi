@@ -156,7 +156,10 @@ def kpis(entries: list[Entry]) -> dict[str, int]:
 # ----------------------------------------------------------------------------
 # Saídas
 # ----------------------------------------------------------------------------
-def render_markdown(week_start: date, run_number: int, entries: list[Entry]) -> str:
+def render_markdown(
+    week_start: date, run_number: int, entries: list[Entry], tz_name: str = "UTC"
+) -> str:
+    tz = ZoneInfo(tz_name)
     k = kpis(entries)
     out = [
         f"# Relatório semanal — semana de {week_start:%d/%m/%Y} (execução #{run_number})",
@@ -172,7 +175,10 @@ def render_markdown(week_start: date, run_number: int, entries: list[Entry]) -> 
         if e.workstream != current:
             current = e.workstream
             out += ["", f"## {current}"]
-        origin = f"{e.channel}, {e.received_at:%d/%m %H:%M}" if e.received_at else e.channel
+        origin = (
+            f"{e.channel}, {e.received_at.astimezone(tz):%d/%m %H:%M}"
+            if e.received_at else e.channel
+        )
         body = e.text if e.text else "Sem resposta ao pedido."
         out += [f"**{e.name}** `[{STATUS_LABEL[e.status]}]` _({origin})_", "> " + body.replace("\n", "\n> ")]
     return "\n".join(out)

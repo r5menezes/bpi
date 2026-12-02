@@ -4,6 +4,7 @@ Uso:  python scripts/seed_demo.py      (usa BPI_DATABASE_URL; rode as migraçõe
 """
 from __future__ import annotations
 
+import os
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -12,8 +13,10 @@ from bpi.blueprints.weekly_report import logic as L
 from bpi.blueprints.weekly_report import service as weekly
 from bpi.core.workspaces import add_member, create_workspace, save_config
 from bpi.db import connect
+from bpi.web.auth import set_password
 
 SP = ZoneInfo("America/Sao_Paulo")
+DEMO_PASSWORD = os.environ.get("BPI_DEMO_PASSWORD", "demo1234")
 
 PARAMS = {
     "participants": [
@@ -60,10 +63,11 @@ if __name__ == "__main__":
     with connect() as conn:
         ws = create_workspace(conn, "Empresa Demo")
         add_member(conn, ws, "gestor@demo.com.br", "Gestora Demo", "gestor")
+        set_password(conn, "gestor@demo.com.br", DEMO_PASSWORD)
         save_config(conn, ws, L.BLUEPRINT_ID, L.WeeklyParams.model_validate(PARAMS).model_dump(mode="json"))
         last_monday = L.week_start_of(date.today()) - timedelta(days=7)
         simulate_week(conn, ws, last_monday - timedelta(days=7), approve=True)
         simulate_week(conn, ws, last_monday, approve=False)
         print(f"Workspace demo: {ws}")
         print(f"Painel:      /w/{ws}/board")
-        print(f"Aprovações:  /dev/login?email=gestor@demo.com.br&next=/w/{ws}/approvals")
+        print(f"Aprovações:  /login  (gestor@demo.com.br / {DEMO_PASSWORD})")

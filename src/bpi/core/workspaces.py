@@ -30,9 +30,7 @@ def add_member(conn: psycopg.Connection, workspace_id: uuid.UUID, email: str, na
     email = email.strip().lower()
     with workspace_tx(conn, workspace_id):
         user_id = conn.execute(
-            "insert into app_user (email, name) values (%s, %s)"
-            " on conflict (email) do update set name = excluded.name returning id",
-            (email, name),
+            "select upsert_user(%s, %s) as id", (email, name)
         ).fetchone()["id"]
         conn.execute(
             "insert into membership (workspace_id, user_id, role) values (%s, %s, %s)"
@@ -44,13 +42,24 @@ def add_member(conn: psycopg.Connection, workspace_id: uuid.UUID, email: str, na
 
 
 def member_role(conn: psycopg.Connection, email: str) -> tuple[uuid.UUID, str] | None:
-    """Papel ativo do usuário no workspace do contexto (chamar dentro de workspace_tx)."""
+    """Papel ativo do usuário no workspace do contexto (chamar dentro de workspace_tx).
+
+    A função SQL `member_role` (SECURITY DEFINER) filtra pelo workspace do
+    contexto e evita expor `app_user`/`membership` fora da RLS.
+    """
     row = conn.execute(
-        "select u.id, m.role from membership m join app_user u on u.id = m.user_id"
-        " where u.email = %s and m.status = 'ativo'",
-        (email.strip().lower(),),
+        "select user_id, role from member_role(%s)", (email.strip().lower(),)
     ).fetchone()
-    return (row["id"], row["role"]) if row else None
+    return (row["user_id"], row["role"]) if row else None
+
+
+def has_role(
+    conn: psycopg.Connection, workspace_id: uuid.UUID | str, email: str, allowed: set[str]
+) -> bool:
+    """True se o usuário tem papel ativo permitido neste workspace."""
+    with workspace_tx(conn, workspace_id):
+        found = member_role(conn, email)
+    return found is not None and found[1] in allowed
 
 
 def save_config(
@@ -65,6 +74,10 @@ def save_config(
     """Cria uma NOVA versão da configuração (versões antigas ficam para auditoria)."""
     policy = {"required": True, "approver_roles": approver_roles or ["admin", "gestor"]}
     with workspace_tx(conn, workspace_id):
+        conn.execute(
+            "select pg_advisory_xact_lock(hashtext(%s))",
+            (f"{workspace_id}|{blueprint_id}",),
+        )
         version = conn.execute(
             "select coalesce(max(version), 0) + 1 as v from blueprint_config where blueprint_id = %s",
             (blueprint_id,),

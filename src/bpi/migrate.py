@@ -10,7 +10,9 @@ import psycopg
 
 from bpi.db import connect
 
-MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
+_SOURCE_DIR = Path(__file__).resolve().parents[2] / "migrations"
+_PACKAGED_DIR = Path(__file__).resolve().parent / "migrations"
+MIGRATIONS_DIR = _SOURCE_DIR if _SOURCE_DIR.is_dir() else _PACKAGED_DIR
 
 
 def migrate(conn: psycopg.Connection, directory: Path = MIGRATIONS_DIR) -> list[str]:
