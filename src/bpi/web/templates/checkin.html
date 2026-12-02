@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Atualização semanal{% endblock %}
+{% block content %}
+<h1>Atualização semanal</h1>
+<p class="muted">{{ ctx.workspace_name }} · {{ ctx.participant_name }} · {{ ctx.workstream }} · responda até {{ deadline }}</p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if closed %}
+  <div class="card">Esta rodada já foi fechada para revisão. A próxima chega na sexta.</div>
+{% else %}
+<form method="post" class="card">
+  {% for q in ctx.questions %}
+    <label for="a{{ loop.index0 }}">{{ q }}</label>
+    <textarea id="a{{ loop.index0 }}" name="answer_{{ loop.index0 }}" maxlength="3000"></textarea>
+  {% endfor %}
+  <label for="att">Precisa de decisão da liderança? (opcional)</label>
+  <input id="att" type="text" name="attention_item" maxlength="500" placeholder="Ex.: termos da renovação do cliente X até quinta">
+  <p class="muted">Seu texto entra no relatório com as suas palavras. Ninguém sênior vê nada antes da revisão do gestor.</p>
+  <button type="submit">Enviar atualização</button>
+</form>
+{% endif %}
+{% endblock %}

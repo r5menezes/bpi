@@ -1,0 +1,59 @@
+"""Fixtures de teste. Testes de banco exigem BPI_TEST_DATABASE_URL (banco descartável!)."""
+from __future__ import annotations
+
+import os
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from bpi.blueprints.weekly_report import logic as L
+from bpi.core.workspaces import add_member, create_workspace, save_config
+from bpi.db import connect
+from bpi.migrate import migrate
+
+SP = ZoneInfo("America/Sao_Paulo")
+WEEK = date(2026, 11, 23)  # segunda-feira
+
+
+def sp(day: int, hour: int, minute: int = 0) -> datetime:
+    """Data/hora em São Paulo na semana de teste (novembro/2026)."""
+    return datetime(2026, 11, day, hour, minute, tzinfo=SP)
+
+
+@pytest.fixture
+def conn():
+    dsn = os.environ.get("BPI_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("BPI_TEST_DATABASE_URL não definido")
+    c = connect(dsn)
+    # Banco de TESTE: o schema é recriado do zero a cada teste.
+    c.execute("drop schema if exists public cascade; create schema public;")
+    migrate(c)
+    yield c
+    c.close()
+
+
+def weekly_params(**overrides) -> dict:
+    params = {
+        "participants": [
+            {"name": "Priya", "contact": "priya@exemplo.com.br", "channel": "web", "workstream": "Comercial"},
+            {"name": "Jonas", "contact": "jonas@exemplo.com.br", "channel": "email", "workstream": "Financeiro"},
+            {"name": "Mia", "contact": "mia@exemplo.com.br", "channel": "web", "workstream": "Operações"},
+            {"name": "Ana", "contact": "ana@exemplo.com.br", "channel": "email", "workstream": "Marketing"},
+        ],
+        "recipients": ["diretoria@exemplo.com.br"],
+        "approver_emails": ["gestor@exemplo.com.br"],
+        "workstream_order": ["Comercial", "Financeiro", "Operações", "Marketing"],
+    }
+    params.update(overrides)
+    return L.WeeklyParams.model_validate(params).model_dump(mode="json")
+
+
+@pytest.fixture
+def workspace(conn):
+    ws = create_workspace(conn, "Empresa Demo")
+    add_member(conn, ws, "gestor@exemplo.com.br", "Gestora", "gestor")
+    add_member(conn, ws, "operador@exemplo.com.br", "Operador", "operador")
+    save_config(conn, ws, L.BLUEPRINT_ID, weekly_params())
+    return ws

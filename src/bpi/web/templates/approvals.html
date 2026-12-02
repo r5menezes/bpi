@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Aprovações{% endblock %}
+{% block content %}
+<h1>Aguardando sua revisão</h1>
+<p class="muted">{{ user }}</p>
+{% for it in items %}
+  {% set c = it.content %}
+  <div class="card">
+    <b>Relatório semanal — semana de {{ it.period_start.strftime('%d/%m/%Y') }}</b> (#{{ it.run_number }})
+    <p class="muted">{{ c.kpis.submitted }} de {{ c.kpis.total }} enviados · {{ c.kpis.needs_decision }} precisam de decisão · {{ c.kpis.pending }} pendente(s)</p>
+    {% if c.executive %}<p>{{ c.executive.summary }}</p>{% endif %}
+    <details><summary>Ver relatório completo</summary><pre class="text">{{ c.markdown }}</pre></details>
+    <form method="post" action="/w/{{ workspace_id }}/approvals/{{ it.id }}">
+      <label for="cm{{ loop.index }}">Comentário (opcional)</label>
+      <input id="cm{{ loop.index }}" type="text" name="comment" maxlength="500">
+      <p><button name="decision" value="approve">Aprovar e publicar</button>
+         <button class="secondary" name="decision" value="reject">Devolver</button></p>
+    </form>
+  </div>
+{% else %}
+  <div class="card muted">Nada pendente.</div>
+{% endfor %}
+{% endblock %}

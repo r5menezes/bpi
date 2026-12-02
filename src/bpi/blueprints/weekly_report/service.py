@@ -1,0 +1,414 @@
+"""Blueprint 3.1 — orquestração com banco: rodada, coleta, compilação, aprovação e publicação."""
+from __future__ import annotations
+
+import os
+import secrets
+import uuid
+from datetime import date, datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import psycopg
+
+from bpi.blueprints.weekly_report import logic as L
+from bpi.core import audit, queue
+from bpi.core.outbox import queue_message
+from bpi.core.workspaces import Forbidden, member_role
+from bpi.db import J, workspace_tx
+
+ACTION_PUBLISH = "publish_weekly_report"
+
+
+class NotFound(Exception):
+    pass
+
+
+class CycleClosed(Exception):
+    """A rodada já foi compilada; novas respostas não entram mais."""
+
+
+class InvalidState(Exception):
+    pass
+
+
+def base_url() -> str:
+    return os.environ.get("BPI_BASE_URL", "http://localhost:8000").rstrip("/")
+
+
+def _latest_config(conn: psycopg.Connection) -> dict[str, Any] | None:
+    return conn.execute(
+        "select * from blueprint_config where blueprint_id = %s and enabled order by version desc limit 1",
+        (L.BLUEPRINT_ID,),
+    ).fetchone()
+
+
+def _tz(conn: psycopg.Connection) -> str:
+    return conn.execute("select timezone from workspace").fetchone()["timezone"]
+
+
+# ----------------------------------------------------------------------------
+# 1) Abrir rodada (idempotente por workspace + semana)
+# ----------------------------------------------------------------------------
+def start_cycle(
+    conn: psycopg.Connection, workspace_id: uuid.UUID, week_start: date, *, trigger: str = "schedule"
+) -> uuid.UUID:
+    with workspace_tx(conn, workspace_id):
+        cfg = _latest_config(conn)
+        if cfg is None:
+            raise NotFound("Blueprint de relatório semanal não configurado neste workspace.")
+        params = L.WeeklyParams.model_validate(cfg["params"])
+        sched = L.build_schedule(week_start, _tz(conn), params)
+        key = L.idempotency_key(str(workspace_id), L.BLUEPRINT_ID, week_start)
+
+        run_number = conn.execute(
+            "select coalesce(max(r.run_number), 0) + 1 as n from workflow_run r"
+            " join blueprint_config c on c.id = r.blueprint_config_id where c.blueprint_id = %s",
+            (L.BLUEPRINT_ID,),
+        ).fetchone()["n"]
+        row = conn.execute(
+            "insert into workflow_run (workspace_id, blueprint_config_id, run_number, trigger, status,"
+            " idempotency_key, period_start) values (%s, %s, %s, %s, 'collecting', %s, %s)"
+            " on conflict (workspace_id, idempotency_key) do nothing returning id",
+            (workspace_id, cfg["id"], run_number, trigger, key, week_start),
+        ).fetchone()
+        if row is None:  # rodada desta semana já existe
+            return conn.execute("select id from workflow_run where idempotency_key = %s", (key,)).fetchone()["id"]
+        run_id = row["id"]
+
+        cycle_id = conn.execute(
+            "insert into checkin_cycle (workspace_id, run_id, week_start, ask_at, remind_at, deadline_at,"
+            " deliver_at, questions, workstream_order) values (%s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
+            (workspace_id, run_id, week_start, sched.ask_at, sched.remind_at, sched.deadline_at,
+             sched.deliver_at, J(params.questions), J(params.workstream_order)),
+        ).fetchone()["id"]
+
+        for p in params.participants:
+            req_id = conn.execute(
+                "insert into checkin_request (workspace_id, cycle_id, participant_name, contact, channel,"
+                " workstream, token) values (%s, %s, %s, %s, %s, %s, %s) returning id",
+                (workspace_id, cycle_id, p.name, p.contact, p.channel, p.workstream, secrets.token_urlsafe(24)),
+            ).fetchone()["id"]
+            queue.enqueue(conn, workspace_id, "weekly.ask", {"request_id": str(req_id)}, sched.ask_at,
+                          dedupe_key=f"weekly.ask:{req_id}")
+
+        queue.enqueue(conn, workspace_id, "weekly.remind", {"run_id": str(run_id)}, sched.remind_at,
+                      dedupe_key=f"weekly.remind:{run_id}")
+        queue.enqueue(conn, workspace_id, "weekly.compile", {"run_id": str(run_id)}, sched.deliver_at,
+                      dedupe_key=f"weekly.compile:{run_id}")
+        audit.log(conn, workspace_id, "system", "run.started", f"workflow_run:{run_id}",
+                  after={"week_start": week_start, "run_number": run_number, "participants": len(params.participants)})
+        return run_id
+
+
+# ----------------------------------------------------------------------------
+# 2) Pedido e lembrete (jobs)
+# ----------------------------------------------------------------------------
+def _checkin_link(token: str) -> str:
+    return f"{base_url()}/c/{token}"
+
+
+def handle_ask(conn: psycopg.Connection, workspace_id: uuid.UUID, payload: dict[str, Any], now: datetime) -> None:
+    with workspace_tx(conn, workspace_id):
+        r = conn.execute(
+            "select q.*, c.deadline_at, c.questions, run.status as run_status, run.id as run_id"
+            " from checkin_request q join checkin_cycle c on c.id = q.cycle_id"
+            " join workflow_run run on run.id = c.run_id where q.id = %s",
+            (payload["request_id"],),
+        ).fetchone()
+        if r is None or r["run_status"] != "collecting" or r["asked_at"] is not None:
+            return  # idempotente: já pedido ou rodada encerrada
+        tz = ZoneInfo(_tz(conn))
+        questions = "\n".join(f"- {q}" for q in r["questions"])
+        body = (
+            f"Olá, {r['participant_name']}!\n\n"
+            f"Sua atualização semanal ({r['workstream']}) até {r['deadline_at'].astimezone(tz):%d/%m às %H:%M}:\n"
+            f"{questions}\n\nResponda pelo link (privado, só seu): {_checkin_link(r['token'])}\n"
+        )
+        channel = "whatsapp" if r["channel"] == "whatsapp" else "email"
+        queue_message(conn, workspace_id, r["contact"], "Sua atualização semanal", body,
+                      channel=channel, related_run=r["run_id"])
+        conn.execute("update checkin_request set asked_at = %s where id = %s", (now, r["id"]))
+        audit.log(conn, workspace_id, "system", "checkin.asked", f"checkin_request:{r['id']}")
+
+
+def handle_remind(conn: psycopg.Connection, workspace_id: uuid.UUID, payload: dict[str, Any], now: datetime) -> None:
+    with workspace_tx(conn, workspace_id):
+        rows = conn.execute(
+            "select q.* , c.deadline_at from checkin_request q join checkin_cycle c on c.id = q.cycle_id"
+            " join workflow_run run on run.id = c.run_id"
+            " where run.id = %s and run.status = 'collecting' and q.reminded_at is null"
+            " and not exists (select 1 from checkin_response x where x.request_id = q.id)",
+            (payload["run_id"],),
+        ).fetchall()
+        tz = ZoneInfo(_tz(conn))
+        for r in rows:
+            body = (
+                f"Olá, {r['participant_name']}! Lembrete: a atualização semanal fecha "
+                f"{r['deadline_at'].astimezone(tz):%d/%m às %H:%M}.\n{_checkin_link(r['token'])}\n"
+            )
+            channel = "whatsapp" if r["channel"] == "whatsapp" else "email"
+            queue_message(conn, workspace_id, r["contact"], "Lembrete: atualização semanal", body,
+                          channel=channel, related_run=payload["run_id"])
+            conn.execute("update checkin_request set reminded_at = %s where id = %s", (now, r["id"]))
+        audit.log(conn, workspace_id, "system", "checkin.reminded", f"workflow_run:{payload['run_id']}",
+                  after={"reminded": len(rows)})
+
+
+# ----------------------------------------------------------------------------
+# 3) Resposta pelo link web (público, via token)
+# ----------------------------------------------------------------------------
+def _lookup(conn: psycopg.Connection, token: str) -> dict[str, Any]:
+    row = conn.execute("select * from checkin_lookup(%s)", (token,)).fetchone()
+    if row is None:
+        raise NotFound("Link de atualização inválido.")
+    return row
+
+
+def checkin_context(conn: psycopg.Connection, token: str) -> dict[str, Any]:
+    ref = _lookup(conn, token)
+    with workspace_tx(conn, ref["workspace_id"]):
+        row = conn.execute(
+            "select q.participant_name, q.workstream, c.questions, c.deadline_at, c.week_start,"
+            " run.status as run_status, w.name as workspace_name, w.timezone"
+            " from checkin_request q join checkin_cycle c on c.id = q.cycle_id"
+            " join workflow_run run on run.id = c.run_id join workspace w on w.id = q.workspace_id"
+            " where q.id = %s",
+            (ref["request_id"],),
+        ).fetchone()
+        return dict(row)
+
+
+def record_response(
+    conn: psycopg.Connection,
+    token: str,
+    answers: list[str],
+    attention_item: str | None,
+    now: datetime,
+    *,
+    channel: str = "web",
+) -> uuid.UUID:
+    ref = _lookup(conn, token)
+    with workspace_tx(conn, ref["workspace_id"]):
+        ctx = conn.execute(
+            "select c.questions, run.status from checkin_request q join checkin_cycle c on c.id = q.cycle_id"
+            " join workflow_run run on run.id = c.run_id where q.id = %s for update of run",
+            (ref["request_id"],),
+        ).fetchone()
+        if ctx["status"] != "collecting":
+            raise CycleClosed("Esta rodada já foi fechada para revisão.")
+        questions = ctx["questions"]
+        if len(answers) != len(questions):
+            raise ValueError("Número de respostas diferente do número de perguntas.")
+        pairs = [{"question": q, "answer": a.strip()} for q, a in zip(questions, answers)]
+        if not any(p["answer"] for p in pairs):
+            raise ValueError("Responda pelo menos uma pergunta.")
+        # Texto preservado nas palavras da pessoa; só concatenamos com as perguntas.
+        text = "\n".join(f"{p['question']} {p['answer']}" for p in pairs if p["answer"])
+        attention = (attention_item or "").strip() or None
+        resp_id = conn.execute(
+            "insert into checkin_response (workspace_id, request_id, received_at, channel, answers, text,"
+            " attention_item) values (%s, %s, %s, %s, %s, %s, %s) returning id",
+            (ref["workspace_id"], ref["request_id"], now, channel, J(pairs), text, attention),
+        ).fetchone()["id"]
+        audit.log(conn, ref["workspace_id"], f"participant:{ref['request_id']}", "checkin.responded",
+                  f"checkin_response:{resp_id}", after={"channel": channel, "has_attention": bool(attention)})
+        return resp_id
+
+
+# ----------------------------------------------------------------------------
+# 4) Compilar (ordem fixa) e pedir aprovação
+# ----------------------------------------------------------------------------
+def compile_cycle(conn: psycopg.Connection, workspace_id: uuid.UUID, run_id: uuid.UUID | str, now: datetime) -> uuid.UUID:
+    with workspace_tx(conn, workspace_id):
+        run = conn.execute(
+            "select r.*, c.params, c.approval_policy from workflow_run r"
+            " join blueprint_config c on c.id = r.blueprint_config_id where r.id = %s for update of r",
+            (run_id,),
+        ).fetchone()
+        if run is None:
+            raise NotFound("Execução não encontrada.")
+        if run["status"] != "collecting":  # idempotente: já compilado
+            art = conn.execute("select id from artifact where run_id = %s and kind = 'team_report'"
+                               " order by version desc limit 1", (run_id,)).fetchone()
+            if art is None:
+                raise InvalidState(f"Execução em estado {run['status']} sem relatório.")
+            return art["id"]
+
+        params = L.WeeklyParams.model_validate(run["params"])
+        cycle = conn.execute("select * from checkin_cycle where run_id = %s", (run_id,)).fetchone()
+        rows = conn.execute(
+            "select q.participant_name, q.workstream, q.channel, resp.id as response_id,"
+            " resp.received_at, resp.text, resp.attention_item, resp.channel as resp_channel"
+            " from checkin_request q left join lateral ("
+            "   select * from checkin_response x where x.request_id = q.id"
+            "   order by x.received_at desc, x.created_at desc limit 1) resp on true"
+            " where q.cycle_id = %s",
+            (cycle["id"],),
+        ).fetchall()
+
+        entries = [
+            L.Entry(
+                name=r["participant_name"],
+                workstream=r["workstream"],
+                channel=r["resp_channel"] or r["channel"],
+                status=L.classify(r["received_at"], cycle["deadline_at"], now),
+                text=r["text"],
+                received_at=r["received_at"],
+                attention_item=r["attention_item"],
+                response_id=str(r["response_id"]) if r["response_id"] else None,
+            )
+            for r in rows
+        ]
+        entries = L.order_entries(entries, params.workstream_order)
+        content = {
+            "week_start": cycle["week_start"].isoformat(),
+            "run_number": run["run_number"],
+            "kpis": L.kpis(entries),
+            "entries": [e.to_dict() for e in entries],
+            "markdown": L.render_markdown(cycle["week_start"], run["run_number"], entries),
+            "executive": L.draft_executive_fallback(entries) if params.executive_version else None,
+        }
+        art_id = conn.execute(
+            "insert into artifact (workspace_id, run_id, kind, content) values (%s, %s, 'team_report', %s)"
+            " returning id",
+            (workspace_id, run_id, J(content)),
+        ).fetchone()["id"]
+
+        # Evidência: cada resposta usada no relatório fica com hash e trecho.
+        for e in entries:
+            if e.response_id:
+                conn.execute(
+                    "insert into evidence (workspace_id, run_id, source_kind, source_ref, locator, snippet, sha256)"
+                    " values (%s, %s, 'checkin_response', %s, %s, %s, %s)",
+                    (workspace_id, run_id, e.response_id, f"{e.workstream}/{e.name}", (e.text or "")[:500],
+                     L.sha256_text(e.text or "")),
+                )
+
+        approval_id = conn.execute(
+            "insert into approval_request (workspace_id, run_id, action, payload) values (%s, %s, %s, %s)"
+            " returning id",
+            (workspace_id, run_id, ACTION_PUBLISH, J({"artifact_id": str(art_id)})),
+        ).fetchone()["id"]
+        conn.execute("update workflow_run set status = 'awaiting_approval' where id = %s", (run_id,))
+
+        k = content["kpis"]
+        for email in params.approver_emails:
+            queue_message(
+                conn, workspace_id, email,
+                f"Relatório semanal pronto para revisão — {k['submitted']} de {k['total']}",
+                f"{k['needs_decision']} item(ns) precisam de decisão; {k['pending']} pendente(s).\n"
+                f"Revisar e aprovar: {base_url()}/w/{workspace_id}/approvals\n",
+                related_run=run_id,
+            )
+        audit.log(conn, workspace_id, "system", "run.compiled", f"workflow_run:{run_id}",
+                  after={"artifact_id": art_id, "approval_id": approval_id, "kpis": k})
+        return art_id
+
+
+# ----------------------------------------------------------------------------
+# 5) Aprovar → publicar no painel (nada sai antes disso)
+# ----------------------------------------------------------------------------
+def decide(
+    conn: psycopg.Connection,
+    workspace_id: uuid.UUID,
+    approval_id: uuid.UUID | str,
+    actor_email: str,
+    approve: bool,
+    now: datetime,
+    comment: str | None = None,
+) -> str:
+    try:
+        return _decide(conn, workspace_id, approval_id, actor_email, approve, now, comment)
+    except Forbidden:
+        # A transação da decisão foi desfeita; a tentativa negada é auditada em transação própria.
+        with workspace_tx(conn, workspace_id):
+            audit.log(conn, workspace_id, actor_email, "approval.denied", f"approval_request:{approval_id}")
+        raise
+
+
+def _decide(
+    conn: psycopg.Connection,
+    workspace_id: uuid.UUID,
+    approval_id: uuid.UUID | str,
+    actor_email: str,
+    approve: bool,
+    now: datetime,
+    comment: str | None,
+) -> str:
+    with workspace_tx(conn, workspace_id):
+        appr = conn.execute(
+            "select a.*, c.approval_policy, c.params from approval_request a"
+            " join workflow_run r on r.id = a.run_id join blueprint_config c on c.id = r.blueprint_config_id"
+            " where a.id = %s for update of a",
+            (approval_id,),
+        ).fetchone()
+        if appr is None:
+            raise NotFound("Aprovação não encontrada.")
+        member = member_role(conn, actor_email)
+        allowed = appr["approval_policy"].get("approver_roles", ["admin", "gestor"])
+        if member is None or member[1] not in allowed:
+            raise Forbidden("Seu papel não permite aprovar este relatório.")
+        if appr["status"] != "pending":
+            raise InvalidState(f"Aprovação já decidida ({appr['status']}).")
+
+        user_id, _ = member
+        decision = "approved" if approve else "rejected"
+        conn.execute(
+            "update approval_request set status = %s, decided_by = %s, decided_at = %s, comment = %s where id = %s",
+            (decision, user_id, now, comment, approval_id),
+        )
+        audit.log(conn, workspace_id, actor_email, f"approval.{decision}", f"approval_request:{approval_id}",
+                  after={"comment": comment})
+
+        run_id = appr["run_id"]
+        if not approve:
+            conn.execute("update workflow_run set status = 'rejected', finished_at = %s where id = %s", (now, run_id))
+            return decision
+
+        art_id = appr["payload"]["artifact_id"]
+        conn.execute("update workflow_run set status = 'approved' where id = %s", (run_id,))
+        conn.execute("update artifact set published = true, published_at = %s where id = %s", (now, art_id))
+        conn.execute("update workflow_run set status = 'published', finished_at = %s where id = %s", (now, run_id))
+        params = L.WeeklyParams.model_validate(appr["params"])
+        link = f"{base_url()}/w/{workspace_id}/board"
+        for email in params.recipients:
+            queue_message(conn, workspace_id, email, "Relatório semanal da equipe",
+                          f"O relatório desta semana foi aprovado e está no painel: {link}\n", related_run=run_id)
+        audit.log(conn, workspace_id, actor_email, "artifact.published", f"artifact:{art_id}", after={"link": link})
+        return decision
+
+
+# ----------------------------------------------------------------------------
+# Leitura: painel (só semanas aprovadas) e fila de aprovações
+# ----------------------------------------------------------------------------
+def board(conn: psycopg.Connection, workspace_id: uuid.UUID) -> list[dict[str, Any]]:
+    with workspace_tx(conn, workspace_id):
+        return conn.execute(
+            "select a.id, a.content, a.published_at, r.run_number, r.period_start"
+            " from artifact a join workflow_run r on r.id = a.run_id"
+            " where a.kind = 'team_report' and a.published order by r.period_start desc"
+        ).fetchall()
+
+
+def pending_approvals(conn: psycopg.Connection, workspace_id: uuid.UUID) -> list[dict[str, Any]]:
+    with workspace_tx(conn, workspace_id):
+        return conn.execute(
+            "select a.id, a.requested_at, r.run_number, r.period_start, art.content"
+            " from approval_request a join workflow_run r on r.id = a.run_id"
+            " join artifact art on art.id = (a.payload->>'artifact_id')::uuid"
+            " where a.status = 'pending' order by a.requested_at"
+        ).fetchall()
+
+
+def submission_trend(conn: psycopg.Connection, workspace_id: uuid.UUID, weeks: int = 8) -> list[dict[str, Any]]:
+    """Envios no prazo por semana (para o gráfico do painel), a partir dos relatórios publicados."""
+    rows = board(conn, workspace_id)[:weeks]
+    return [{"week_start": r["period_start"], "on_time": r["content"]["kpis"]["submitted"] - r["content"]["kpis"]["late"],
+             "total": r["content"]["kpis"]["total"]} for r in reversed(rows)]
+
+
+JOB_HANDLERS = {
+    "weekly.ask": handle_ask,
+    "weekly.remind": handle_remind,
+    "weekly.compile": lambda conn, ws, payload, now: compile_cycle(conn, ws, payload["run_id"], now),
+}
