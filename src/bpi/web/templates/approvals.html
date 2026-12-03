@@ -2,7 +2,12 @@
 {% block title %}Aprovações{% endblock %}
 {% block content %}
 <h1>Aguardando sua revisão</h1>
-<p class="muted">{{ user }}</p>
+<div class="muted">{{ user }}
+  <form method="post" action="/logout" style="display:inline">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <button class="secondary" type="submit">Sair</button>
+  </form>
+</div>
 {% for it in items %}
   {% set c = it.content %}
   <div class="card">
@@ -11,6 +16,7 @@
     {% if c.executive %}<p>{{ c.executive.summary }}</p>{% endif %}
     <details><summary>Ver relatório completo</summary><pre class="text">{{ c.markdown }}</pre></details>
     <form method="post" action="/w/{{ workspace_id }}/approvals/{{ it.id }}">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
       <label for="cm{{ loop.index }}">Comentário (opcional)</label>
       <input id="cm{{ loop.index }}" type="text" name="comment" maxlength="500">
       <p><button name="decision" value="approve">Aprovar e publicar</button>

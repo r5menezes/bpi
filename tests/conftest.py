@@ -5,6 +5,7 @@ import os
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+import psycopg
 import pytest
 
 from bpi.blueprints.weekly_report import logic as L
@@ -26,6 +27,13 @@ def conn():
     dsn = os.environ.get("BPI_TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("BPI_TEST_DATABASE_URL não definido")
+    # Trava de segurança: estes testes DESTROEM o schema public.
+    dbname = psycopg.conninfo.conninfo_to_dict(dsn).get("dbname", "")
+    if not str(dbname).endswith("_test") and os.environ.get("BPI_TEST_ALLOW_ANY_DB") != "1":
+        raise RuntimeError(
+            f"Recusando rodar em {dbname!r}: use um banco terminado em '_test' "
+            "ou defina BPI_TEST_ALLOW_ANY_DB=1 conscientemente."
+        )
     c = connect(dsn)
     # Banco de TESTE: o schema é recriado do zero a cada teste.
     c.execute("drop schema if exists public cascade; create schema public;")

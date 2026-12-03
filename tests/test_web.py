@@ -28,8 +28,9 @@ def test_fluxo_web(client, conn, workspace):
     assert r.status_code == 200 and "Recebido" in r.text
     assert client.get("/c/token-invalido").status_code == 404
 
-    assert "Nenhuma semana aprovada" in client.get(f"/w/{workspace}/board").text
-    assert client.get(f"/w/{workspace}/approvals").status_code == 401
+    assert "Nenhuma semana aprovada" in client.get(f"/w/{workspace}/board", headers={"X-User-Email": "gestor@exemplo.com.br"}).text
+    r = client.get(f"/w/{workspace}/approvals", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == f"/login?next=/w/{workspace}/approvals"
 
     weekly.compile_cycle(conn, workspace, conn.execute("select id from workflow_run").fetchone()["id"], sp(30, 8))
     page = client.get(f"/w/{workspace}/approvals", headers={"X-User-Email": "gestor@exemplo.com.br"})
@@ -44,12 +45,13 @@ def test_fluxo_web(client, conn, workspace):
                     headers={"X-User-Email": "gestor@exemplo.com.br"}, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"].endswith("/board")
 
-    board = client.get(f"/w/{workspace}/board").text
+    board = client.get(f"/w/{workspace}/board", headers={"X-User-Email": "gestor@exemplo.com.br"}).text
     assert "Fechei 2 contratos." in board and "Precisa de decisão" in board and "1 de 4" in board
 
 
 def test_sem_dev_auth_aprovacao_bloqueada(client, workspace, monkeypatch):
     monkeypatch.delenv("BPI_DEV_AUTH")
-    r = client.get(f"/w/{workspace}/approvals", headers={"X-User-Email": "gestor@exemplo.com.br"})
-    assert r.status_code == 401
+    r = client.get(f"/w/{workspace}/approvals", headers={"X-User-Email": "gestor@exemplo.com.br"},
+                   follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].startswith("/login?next=")
     assert client.get("/dev/login", params={"email": "x@y.com"}).status_code == 404

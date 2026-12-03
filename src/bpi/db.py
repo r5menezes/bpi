@@ -25,6 +25,15 @@ def connect(url: str | None = None) -> psycopg.Connection:
     return psycopg.connect(url or database_url(), row_factory=dict_row, autocommit=True)
 
 
+def worker_database_url() -> str:
+    """URL do worker: papel com BYPASSRLS e acesso a `job` (bpi_worker em produção)."""
+    return os.environ.get("BPI_WORKER_DATABASE_URL") or database_url()
+
+
+def worker_connect(url: str | None = None) -> psycopg.Connection:
+    return psycopg.connect(url or worker_database_url(), row_factory=dict_row, autocommit=True)
+
+
 def _app_role() -> str | None:
     role = os.environ.get("BPI_DB_ROLE", "bpi_app").strip()
     if not role:
