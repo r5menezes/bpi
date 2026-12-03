@@ -137,3 +137,88 @@ def test_ultima_resposta_prevalece(conn, workspace):
     drain(conn, sp(30, 8))
     mia = next(e for e in weekly.pending_approvals(conn, workspace)[0]["content"]["entries"] if e["name"] == "Mia")
     assert "Versão 2 corrigida" in mia["text"] and mia["status"] == "submitted"
+
+
+def test_llm_roda_fora_da_transacao_e_descarta_texto_desatualizado(conn, workspace, monkeypatch):
+    """A chamada ao LLM não segura lock; se uma resposta chega durante ela, vale a versão por regras."""
+    from bpi import llm
+    from psycopg.pq import TransactionStatus
+
+    worker.tick_schedules(conn, sp(23, 10))
+    drain(conn, sp(27, 8))
+    token = conn.execute("select token from checkin_request where participant_name = 'Priya'").fetchone()["token"]
+    run_id = conn.execute("select id from workflow_run").fetchone()["id"]
+    seen = {}
+
+    class Provider:
+        name = "fake:model"
+
+        def rewrite_summary(self, payload):
+            seen["tx"] = conn.info.transaction_status
+            # Check-in enviado durante a chamada: não pode bloquear (não há lock aberto).
+            weekly.record_response(conn, token, ["Fechei 2 contratos.", "", ""], None, sp(27, 9))
+            return "Texto do modelo, sem números."
+
+    monkeypatch.setattr(llm, "provider_from_env", lambda: Provider())
+    weekly.compile_cycle(conn, workspace, run_id, sp(27, 19))
+    assert seen["tx"] == TransactionStatus.IDLE
+
+    c = weekly.pending_approvals(conn, workspace)[0]["content"]
+    assert c["kpis"]["submitted"] == 1                    # a resposta tardia entrou no relatório
+    assert c["executive"]["generated_by"] == "regras"     # e o texto do LLM (desatualizado) não
+    assert c["executive"]["summary"].startswith("1 de 4")
+
+
+def test_llm_aplicado_quando_dados_nao_mudam(conn, workspace, monkeypatch):
+    from bpi import llm
+
+    worker.tick_schedules(conn, sp(23, 10))
+    drain(conn, sp(27, 8))
+    run_id = conn.execute("select id from workflow_run").fetchone()["id"]
+
+    class Provider:
+        name = "fake:model"
+
+        def rewrite_summary(self, payload):
+            return "Nenhuma das áreas respondeu ainda; não há decisões pendentes."
+
+    monkeypatch.setattr(llm, "provider_from_env", lambda: Provider())
+    weekly.compile_cycle(conn, workspace, run_id, sp(27, 19))
+    c = weekly.pending_approvals(conn, workspace)[0]["content"]
+    assert c["executive"]["generated_by"] == "fake:model"
+
+
+def test_llm_descartado_quando_resposta_e_corrigida_sem_mudar_kpis(conn, workspace, monkeypatch):
+    """Correção de texto muda o fingerprint dos dados, mesmo com a mesma contagem."""
+    from bpi import llm
+
+    worker.tick_schedules(conn, sp(23, 10))
+    drain(conn, sp(27, 8))
+    token = conn.execute("select token from checkin_request where participant_name = 'Priya'").fetchone()["token"]
+    weekly.record_response(conn, token, ["Fechei 1 contrato.", "", ""], None, sp(27, 8))
+    run_id = conn.execute("select id from workflow_run").fetchone()["id"]
+
+    class Provider:
+        name = "fake:model"
+
+        def rewrite_summary(self, payload):
+            weekly.record_response(conn, token, ["Fechei 3 contratos.", "", ""], None, sp(27, 9))
+            return "Texto do modelo, sem números."
+
+    monkeypatch.setattr(llm, "provider_from_env", lambda: Provider())
+    weekly.compile_cycle(conn, workspace, run_id, sp(27, 19))
+    c = weekly.pending_approvals(conn, workspace)[0]["content"]
+    assert c["kpis"]["submitted"] == 1
+    assert c["executive"]["generated_by"] == "regras"
+    priya = next(e for e in c["entries"] if e["name"] == "Priya")
+    assert "3 contratos" in priya["text"]
+
+
+def test_run_number_sequencial_entre_semanas(conn, workspace):
+    from datetime import date
+
+    a = weekly.start_cycle(conn, workspace, date(2026, 11, 23))
+    b = weekly.start_cycle(conn, workspace, date(2026, 11, 30))
+    assert weekly.start_cycle(conn, workspace, date(2026, 11, 23)) == a   # idempotente
+    nums = {r["id"]: r["run_number"] for r in conn.execute("select id, run_number from workflow_run")}
+    assert (nums[a], nums[b]) == (1, 2)

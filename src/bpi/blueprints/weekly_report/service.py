@@ -1,6 +1,7 @@
 """Blueprint 3.1 — orquestração com banco: rodada, coleta, compilação, aprovação e publicação."""
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import uuid
@@ -65,8 +66,9 @@ def start_cycle(
         params = L.WeeklyParams.model_validate(cfg["params"])
         sched = L.build_schedule(week_start, _tz(conn), params)
         key = L.idempotency_key(str(workspace_id), L.BLUEPRINT_ID, week_start)
-        # Serializa a abertura por workspace+semana: evita run_number duplicado.
-        conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (key,))
+        # Serializa a abertura por workspace+blueprint (não por semana): rodadas de semanas
+        # diferentes abertas ao mesmo tempo também não podem repetir o run_number.
+        conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"{workspace_id}|{L.BLUEPRINT_ID}",))
 
         run_number = conn.execute(
             "select coalesce(max(r.run_number), 0) + 1 as n from workflow_run r"
@@ -238,7 +240,68 @@ def record_response(
 # ----------------------------------------------------------------------------
 # 4) Compilar (ordem fixa) e pedir aprovação
 # ----------------------------------------------------------------------------
+def _entries(conn: psycopg.Connection, cycle: dict[str, Any], params: L.WeeklyParams, now: datetime) -> list[L.Entry]:
+    """Última resposta de cada participante, já classificada e na ordem fixa (dentro de workspace_tx)."""
+    rows = conn.execute(
+        "select q.participant_name, q.workstream, q.channel, resp.id as response_id,"
+        " resp.received_at, resp.text, resp.attention_item, resp.channel as resp_channel"
+        " from checkin_request q left join lateral ("
+        "   select * from checkin_response x where x.request_id = q.id"
+        "   order by x.received_at desc, x.created_at desc limit 1) resp on true"
+        " where q.cycle_id = %s",
+        (cycle["id"],),
+    ).fetchall()
+    entries = [
+        L.Entry(
+            name=r["participant_name"],
+            workstream=r["workstream"],
+            channel=r["resp_channel"] or r["channel"],
+            status=L.classify(r["received_at"], cycle["deadline_at"], now),
+            text=r["text"],
+            received_at=r["received_at"],
+            attention_item=r["attention_item"],
+            response_id=str(r["response_id"]) if r["response_id"] else None,
+        )
+        for r in rows
+    ]
+    return L.order_entries(entries, params.workstream_order)
+
+
+def _entries_fingerprint(entries: list[L.Entry]) -> str:
+    """Identifica exatamente os dados usados no executivo (não só o texto do resumo)."""
+    payload = json.dumps([e.to_dict() for e in entries], sort_keys=True, ensure_ascii=False)
+    return L.sha256_text(payload)
+
+
+def _executive_draft(
+    conn: psycopg.Connection, workspace_id: uuid.UUID, run_id: uuid.UUID | str, now: datetime
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Fase 1 (transação curta, sem lock): rascunho executivo e impressão digital dos dados."""
+    with workspace_tx(conn, workspace_id):
+        run = conn.execute(
+            "select r.status, c.params from workflow_run r"
+            " join blueprint_config c on c.id = r.blueprint_config_id where r.id = %s",
+            (run_id,),
+        ).fetchone()
+        if run is None or run["status"] != "collecting":
+            return None, None
+        params = L.WeeklyParams.model_validate(run["params"])
+        if not params.executive_version:
+            return None, None
+        cycle = conn.execute("select * from checkin_cycle where run_id = %s", (run_id,)).fetchone()
+        if cycle is None:
+            return None, None
+        entries = _entries(conn, cycle, params, now)
+        return L.draft_executive_fallback(entries), _entries_fingerprint(entries)
+
+
 def compile_cycle(conn: psycopg.Connection, workspace_id: uuid.UUID, run_id: uuid.UUID | str, now: datetime) -> uuid.UUID:
+    # Fase 1 + LLM fora de qualquer transação: a chamada (até BPI_LLM_TIMEOUT) não segura
+    # lock no workflow_run nem bloqueia quem está enviando o check-in.
+    draft, draft_fingerprint = _executive_draft(conn, workspace_id, run_id, now)
+    refined = llm.refine_executive(draft) if draft is not None else None
+
+    # Fase 2: transação curta com lock; recalcula tudo a partir do banco.
     with workspace_tx(conn, workspace_id):
         run = conn.execute(
             "select r.*, c.params, c.approval_policy from workflow_run r"
@@ -256,34 +319,16 @@ def compile_cycle(conn: psycopg.Connection, workspace_id: uuid.UUID, run_id: uui
 
         params = L.WeeklyParams.model_validate(run["params"])
         cycle = conn.execute("select * from checkin_cycle where run_id = %s", (run_id,)).fetchone()
-        rows = conn.execute(
-            "select q.participant_name, q.workstream, q.channel, resp.id as response_id,"
-            " resp.received_at, resp.text, resp.attention_item, resp.channel as resp_channel"
-            " from checkin_request q left join lateral ("
-            "   select * from checkin_response x where x.request_id = q.id"
-            "   order by x.received_at desc, x.created_at desc limit 1) resp on true"
-            " where q.cycle_id = %s",
-            (cycle["id"],),
-        ).fetchall()
-
-        entries = [
-            L.Entry(
-                name=r["participant_name"],
-                workstream=r["workstream"],
-                channel=r["resp_channel"] or r["channel"],
-                status=L.classify(r["received_at"], cycle["deadline_at"], now),
-                text=r["text"],
-                received_at=r["received_at"],
-                attention_item=r["attention_item"],
-                response_id=str(r["response_id"]) if r["response_id"] else None,
-            )
-            for r in rows
-        ]
-        entries = L.order_entries(entries, params.workstream_order)
+        entries = _entries(conn, cycle, params, now)
         executive = L.draft_executive_fallback(entries) if params.executive_version else None
-        if executive is not None:
-            # O LLM só reescreve a redação; números/listas continuam determinísticos.
-            executive = llm.refine_executive(executive)
+        # O texto do LLM só vale se os dados não mudaram desde a fase 1 (ex.: resposta
+        # chegou ou foi corrigida durante a chamada). Senão, vale a versão por regras.
+        if (
+            executive is not None
+            and refined is not None
+            and draft_fingerprint == _entries_fingerprint(entries)
+        ):
+            executive = refined
         content = {
             "week_start": cycle["week_start"].isoformat(),
             "run_number": run["run_number"],

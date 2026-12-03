@@ -14,9 +14,10 @@ calcula (em código) e redige; nada sai para ninguém antes da aprovação do ge
 | Fila de jobs no Postgres (`SKIP LOCKED`, retry exponencial, DLQ, recuperação de travados) | ✅ testado |
 | Aprovação obrigatória, auditoria imutável (privilégio + gatilho), evidência com hash, outbox | ✅ testado |
 | Blueprint 3.1 Relatório semanal: pedido → lembrete → resposta pelo link → compilação em ordem fixa → aprovação → painel com histórico | ✅ testado |
-| Login local (e-mail + senha argon2, sessão HttpOnly, CSRF) e checagem de vínculo com o workspace | ✅ |
+| Login local (e-mail + senha argon2, sessão HttpOnly, CSRF), limite de tentativas por e-mail/IP (15 min; sucesso zera os dois contadores) e checagem de vínculo com o workspace | ✅ |
+| Painel e aprovações exigem login + vínculo; navegação sem sessão volta ao login com `next` | ✅ testado |
 | Papéis de banco separados: `bpi_app` (RLS) e `bpi_worker` (BYPASSRLS, só fila) | ✅ |
-| Versão executiva | ⚙️ regras por padrão; Ollama opcional (mesmo schema) |
+| Versão executiva | ⚙️ regras por padrão; Ollama opcional (mesmo schema), chamado fora de transação |
 | Envio real de e-mail (outbox → provedor) | ⏳ S2 |
 | 3.5 Campanha · 3.3 Contratos e pagamentos · 3.4 Coleções · 3.2 Book da diretoria · Grant Radar | ⏳ roadmap |
 
@@ -76,7 +77,14 @@ export BPI_OLLAMA_MODEL=qwen2.5:3b
 
 O LLM **só reescreve o `summary`** da versão executiva. Números, prazos, decisões e lacunas
 continuam vindo de `logic.py`. Se o Ollama cair, estourar timeout, devolver JSON inválido ou
-introduzir um número que não estava no resumo original, o relatório usa o texto determinístico.
+introduzir um número (em dígitos ou por extenso) que não estava no resumo original, ou um nome
+próprio/sigla fora do resumo/decisões/lacunas, o relatório usa o texto determinístico. A chamada
+ao LLM acontece **fora** de transação; se uma resposta chegar ou for corrigida durante a chamada,
+o texto do LLM é descartado e vale a versão por regras recalculada.
+
+> Em produção atrás de proxy reverso, o limite por IP precisa do IP real do cliente
+> (por exemplo, `ProxyHeadersMiddleware`/`X-Forwarded-For` de um proxy confiável). Caso
+> contrário, todos os logins compartilham o IP do proxy e o limite por IP vira global.
 
 ## Estrutura
 

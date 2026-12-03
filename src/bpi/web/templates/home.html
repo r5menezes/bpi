@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Início{% endblock %}
+{% block content %}
+<h1>Seus workspaces</h1>
+<p class="muted">Conectado como {{ user }}</p>
+{% for w in items %}
+  <div class="card">
+    <b>{{ w.name }}</b> <span class="tag">{{ w.role }}</span>
+    <p><a href="/w/{{ w.workspace_id }}/board">Painel semanal</a> · <a href="/w/{{ w.workspace_id }}/approvals">Aprovações</a></p>
+  </div>
+{% else %}
+  <div class="card muted">Você ainda não participa de nenhum workspace. Peça acesso a um administrador.</div>
+{% endfor %}
+{% if csrf %}
+<form method="post" action="/logout"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="secondary" type="submit">Sair</button></form>
+{% endif %}
+{% endblock %}

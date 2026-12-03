@@ -95,13 +95,108 @@ def provider_from_env() -> LLMProvider | None:
     raise ValueError(f"BPI_LLM_PROVIDER desconhecido: {kind!r}")
 
 
+_UNITS = {
+    "zero": 0, "um": 1, "uma": 1, "dois": 2, "duas": 2, "três": 3, "tres": 3, "quatro": 4,
+    "cinco": 5, "seis": 6, "sete": 7, "oito": 8, "nove": 9, "dez": 10, "onze": 11, "doze": 12,
+    "treze": 13, "catorze": 14, "quatorze": 14, "quinze": 15, "dezesseis": 16, "dezessete": 17,
+    "dezoito": 18, "dezenove": 19,
+}
+_TENS = {"vinte": 20, "trinta": 30, "quarenta": 40, "cinquenta": 50, "sessenta": 60,
+         "setenta": 70, "oitenta": 80, "noventa": 90}
+_WORDS = {**_UNITS, **_TENS, "cem": 100, "cento": 100, "metade": 50, "dobro": 2, "triplo": 3,
+          "dezena": 10, "dezenas": 10, "dúzia": 12, "duzia": 12}
+_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)*|[A-Za-zÀ-ÿ]+")
+
+
 def _numbers(text: str) -> set[str]:
-    return set(re.findall(r"\d+", text))
+    """Números do texto, em dígitos ou por extenso (pt-BR, até 'noventa e nove')."""
+    found: set[str] = set()
+    tokens = [t.lower() for t in _TOKEN_RE.findall(text)]
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok[0].isdigit():
+            found.add(re.sub(r"[.,]", "", tok))  # "1.200" e "1200" são o mesmo número
+        elif tok in _TENS and i + 2 < len(tokens) and tokens[i + 1] == "e" and tokens[i + 2] in _UNITS:
+            found.add(str(_TENS[tok] + _UNITS[tokens[i + 2]]))  # "vinte e três" -> 23
+            i += 2
+        elif tok in _WORDS:
+            found.add(str(_WORDS[tok]))
+        i += 1
+    return found
 
 
-def _is_safe(original: str, rewritten: str) -> bool:
-    """Rejeita texto que introduza números que não estavam no resumo original."""
-    return _numbers(rewritten) <= _numbers(original)
+# Palavras comuns no começo de frase que não são nomes próprios. A lista é
+# deliberadamente conservadora: se ainda restar dúvida, o fallback por regras vence.
+_STOPWORDS = frozenset(
+    """
+    a o as os um uma uns umas de do da dos das em no na nos nas por para com sem sob sobre
+    entre e ou mas que se quando como onde porque pois tambem também ja já ainda nao não sim
+    muito mais menos todo toda todos todas outro outra outros outras este esta estes estas
+    esse essa esses essas aquele aquela aquilo isso isto ele ela eles elas eu nos voce você
+    vocês seu sua seus suas nosso nossa nossos nossas neste nesta nesse nessa naquele naquela
+    hoje ontem amanha amanhã agora entao então assim apenas cada qual quais quem cujo cuja
+    durante apos após antes desde ate até nenhum nenhuma nenhuns nenhumas algumas alguns
+    muitas muitos poucas poucos demais
+    """.split()
+)
+
+_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+")
+
+# Formas verbais comuns no começo de frase ("Falta uma decisão", "Há uma lacuna").
+# Sem isso, a checagem de nomes confundiria o verbo capitalizado com um nome próprio.
+_STARTER_VERBS = frozenset(
+    """
+    falta faltam ha há houve houveram foi foram esta está estao estão sao são tem têm temos
+    recebemos recebeu receberam respondeu responderam enviou enviaram entregou entregaram
+    concluiu concluiram concluíram segue seguem permanece permanecem pede pedem aguarda
+    aguardam precisa precisam totaliza totalizam soma somam representa representam aparece
+    aparecem mostra mostram indica indicam destaca destacam cabe cabem resta restam
+    """.split()
+)
+
+
+def _sentence_start(text: str, pos: int) -> bool:
+    """True se a palavra em `pos` abre uma frase (ignorando aspas e parênteses)."""
+    i = pos - 1
+    while i >= 0 and text[i] in " \t\r\n\"'“”‘’([{":
+        i -= 1
+    return i < 0 or text[i] in ".!?\n"
+
+
+def _proper_names(text: str) -> set[str]:
+    """Candidatos a nome próprio: capitalizados fora de palavras comuns e siglas.
+
+    É uma heurística conservadora. Um falso positivo só faz o resumo cair no texto
+    determinístico; um falso negativo deixaria passar um nome inventado.
+    """
+    names: set[str] = set()
+    for m in _WORD_RE.finditer(text):
+        word = m.group(0)
+        low = word.lower()
+        if low in _WORDS or low in _STOPWORDS:
+            continue
+        if word.isupper() and len(word) >= 2:
+            names.add(low)  # sigla: CEO, SLA, KPI
+            continue
+        if not word[0].isupper():
+            continue
+        if _sentence_start(text, m.start()) and (low in _STARTER_VERBS or low.endswith("mente")):
+            continue
+        names.add(low)
+    return names
+
+
+def _is_safe(original: str, rewritten: str, context: str = "") -> bool:
+    """Rejeita texto que introduza números ou nomes que não estavam no material de origem.
+
+    Números precisam existir no resumo original; nomes, no resumo ou nos dados de apoio.
+    A comparação é por token inteiro (evita aceitar "Ana" por causa de "análise").
+    """
+    if not _numbers(rewritten) <= _numbers(original):
+        return False
+    source_tokens = {t.lower() for t in _TOKEN_RE.findall(f"{original}\n{context}")}
+    return all(name in source_tokens for name in _proper_names(rewritten))
 
 
 def refine_executive(
@@ -117,8 +212,11 @@ def refine_executive(
     original = str(executive.get("summary", ""))
     try:
         rewritten = provider.rewrite_summary(executive)
-        if not _is_safe(original, rewritten):
-            log.warning("resumo do LLM introduziu números novos; usando fallback")
+        context = json.dumps(
+            {k: executive.get(k) for k in ("decisions", "coverage_gaps")}, ensure_ascii=False
+        )
+        if not _is_safe(original, rewritten, context):
+            log.warning("resumo do LLM introduziu números ou nomes novos; usando fallback")
             return executive
         return {**executive, "summary": rewritten, "generated_by": provider.name}
     except Exception as exc:  # noqa: BLE001 — LLM nunca derruba a compilação

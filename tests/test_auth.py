@@ -66,12 +66,14 @@ def test_login_sessao_csrf_e_logout(client, conn, workspace):
 
     out = client.post("/logout", data={"_csrf": csrf}, follow_redirects=False)
     assert out.status_code == 303
-    assert client.get(f"/w/{workspace}/approvals").status_code == 401
+    r = client.get(f"/w/{workspace}/approvals", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].startswith("/login?next=")
 
 
 def test_next_nao_permite_redirect_externo():
-    assert web._safe_next("//evil.com") == "/health"
-    assert web._safe_next("https://evil.com") == "/health"
+    assert web._safe_next("//evil.com") == "/"
+    assert web._safe_next("https://evil.com") == "/"
+    assert web._safe_next("/\\evil.com") == "/"
     assert web._safe_next("/w/123/approvals") == "/w/123/approvals"
 
 
@@ -103,3 +105,61 @@ def test_worker_enxerga_job_mas_app_nao(conn, workspace):
     with conn.transaction():
         conn.execute("set local role bpi_worker")
         assert conn.execute("select count(*) as n from job").fetchone()["n"] == 1
+
+
+def test_painel_exige_login_e_vinculo(client, conn, workspace):
+    r = client.get(f"/w/{workspace}/board?week=2026-11-23", follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == f"/login?next=/w/{workspace}/board%3Fweek%3D2026-11-23"
+
+    outro = create_workspace(conn, "Outra Empresa")
+    add_member(conn, outro, "outra@exemplo.com.br", "Outra", "visualizador")
+    auth.set_password(conn, "outra@exemplo.com.br", PASSWORD)
+    client.post("/login", data={"email": "outra@exemplo.com.br", "password": PASSWORD})
+    assert client.get(f"/w/{workspace}/board").status_code == 403
+    assert client.get(f"/w/{outro}/board").status_code == 200
+
+
+def test_inicio_leva_ao_workspace_ou_lista(client, conn, workspace):
+    auth.set_password(conn, "gestor@exemplo.com.br", PASSWORD)
+    r = client.post("/login", data={"email": "gestor@exemplo.com.br", "password": PASSWORD},
+                    follow_redirects=False)
+    assert r.headers["location"] == "/"
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == f"/w/{workspace}/board"
+
+    outro = create_workspace(conn, "Outra Empresa")
+    add_member(conn, outro, "gestor@exemplo.com.br", "Gestora", "visualizador")
+    page = client.get("/")
+    assert page.status_code == 200 and "Empresa Demo" in page.text and "Outra Empresa" in page.text
+
+
+def test_login_bloqueia_apos_falhas_e_libera_apos_sucesso(client, conn, workspace):
+    auth.set_password(conn, "gestor@exemplo.com.br", PASSWORD)
+    login = lambda pwd: client.post(  # noqa: E731
+        "/login", data={"email": "Gestor@exemplo.com.br", "password": pwd}, follow_redirects=False)
+
+    # Sucesso zera a contagem anterior.
+    for _ in range(auth.MAX_FAILS_PER_EMAIL - 1):
+        assert login("errada").status_code == 401
+    assert login(PASSWORD).status_code == 303
+    for _ in range(auth.MAX_FAILS_PER_EMAIL):
+        assert login("errada").status_code == 401
+    # Bloqueado: nem a senha certa entra; a resposta não revela se a conta existe.
+    assert login(PASSWORD).status_code == 429
+    r = client.post("/login", data={"email": "nao-existe@exemplo.com.br", "password": "x"})
+    assert r.status_code == 401
+    # Passada a janela, volta a aceitar.
+    conn.execute("update login_attempt set at = at - interval '16 minutes'")
+    assert login(PASSWORD).status_code == 303
+
+
+def test_limite_por_ip(conn, workspace, monkeypatch):
+    monkeypatch.setattr(auth, "MAX_FAILS_PER_IP", 3)
+    for i in range(3):
+        auth.record_login_attempt(conn, f"u{i}@exemplo.com.br", "10.0.0.1", False)
+    assert auth.login_blocked(conn, "novo@exemplo.com.br", "10.0.0.1")
+    assert not auth.login_blocked(conn, "novo@exemplo.com.br", "10.0.0.2")
+    # Sucesso também zera o contador do IP (não só o do e-mail).
+    auth.record_login_attempt(conn, "ok@exemplo.com.br", "10.0.0.1", True)
+    assert not auth.login_blocked(conn, "novo@exemplo.com.br", "10.0.0.1")

@@ -3,17 +3,19 @@
 Rotas S1:
   GET  /health                         liveness
   GET  /health/ready                   readiness (checa o banco)
+  GET  /                               início: workspaces do usuário (requer login)
   GET  /login                          formulário de login local
   POST /login                          autentica e abre sessão
   POST /logout                         encerra a sessão
   GET  /c/{token}                      formulário privado de check-in (link enviado a cada pessoa)
   POST /c/{token}                      registra a resposta
-  GET  /w/{ws}/board[?week=AAAA-MM-DD] painel com histórico (somente semanas aprovadas)
+  GET  /w/{ws}/board[?week=AAAA-MM-DD] painel com histórico (somente semanas aprovadas; requer login + vínculo)
   GET  /w/{ws}/approvals               fila de aprovação (requer login + vínculo)
   POST /w/{ws}/approvals/{id}          aprovar / devolver (requer login + papel)
 
 Autenticação: local (e-mail + senha + sessão). `BPI_DEV_AUTH=1` mantém o atalho
 de desenvolvimento por X-User-Email/cookie, bloqueado quando BPI_ENV=production.
+Páginas GET sem sessão redirecionam para /login?next=<página>.
 """
 from __future__ import annotations
 
@@ -22,10 +24,12 @@ import uuid
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
 import psycopg
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
@@ -40,6 +44,20 @@ app = FastAPI(title="BPI — agentes operacionais", docs_url=None, redoc_url=Non
 
 if os.environ.get("BPI_ENV", "").lower() == "production" and os.environ.get("BPI_DEV_AUTH") == "1":
     raise RuntimeError("BPI_DEV_AUTH=1 não é permitido com BPI_ENV=production.")
+
+
+def _is_page_path(path: str) -> bool:
+    """Rotas HTML que redirecionam para o login; APIs futuras continuam com 401."""
+    return path == "/" or path.startswith("/w/")
+
+
+@app.exception_handler(HTTPException)
+async def login_redirect(request: Request, exc: HTTPException):
+    """Navegação sem sessão vai para o login e volta para a página pedida."""
+    if exc.status_code == 401 and request.method == "GET" and _is_page_path(request.url.path):
+        target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        return RedirectResponse(f"/login?next={quote(target, safe='/')}", status_code=303)
+    return await http_exception_handler(request, exc)
 
 
 @app.middleware("http")
@@ -78,9 +96,17 @@ def _cookie_secure() -> bool:
     return os.environ.get("BPI_ENV", "").lower() == "production"
 
 
-def _safe_next(next_url: str | None, default: str = "/health") -> str:
-    """Evita open redirect: só caminhos internos absolutos."""
-    if not next_url or not next_url.startswith("/") or next_url.startswith("//"):
+def _safe_next(next_url: str | None, default: str = "/") -> str:
+    """Evita open redirect: só caminhos internos absolutos, sem esquema/host."""
+    if not next_url:
+        return default
+    # Navegadores tratam "\" como "/"; rejeita também caracteres de controle.
+    if "\\" in next_url or any(ord(ch) < 0x20 for ch in next_url):
+        return default
+    parts = urlsplit(next_url)
+    if parts.scheme or parts.netloc:
+        return default
+    if not parts.path.startswith("/") or parts.path.startswith("//"):
         return default
     return next_url
 
@@ -150,7 +176,7 @@ def health_ready(conn: psycopg.Connection = Depends(get_conn)) -> dict[str, str]
 # Login / logout
 # ----------------------------------------------------------------------------
 @app.get("/login", response_class=HTMLResponse)
-def login_form(request: Request, next: str = "/health"):
+def login_form(request: Request, next: str = "/"):
     return templates.TemplateResponse(
         request, "login.html", {"next": _safe_next(next), "error": None}
     )
@@ -161,10 +187,20 @@ def login_submit(
     request: Request,
     email: str = Form(...),
     password: str = Form(...),
-    next: str = Form(default="/health"),
+    next: str = Form(default="/"),
     conn: psycopg.Connection = Depends(get_conn),
 ):
+    ip = request.client.host if request.client else None
+    if auth.login_blocked(conn, email, ip):
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {"next": _safe_next(next),
+             "error": "Muitas tentativas sem sucesso. Aguarde 15 minutos e tente de novo."},
+            status_code=429,
+        )
     user = auth.authenticate(conn, email, password)
+    auth.record_login_attempt(conn, email, ip, user is not None)
     if user is None:
         return templates.TemplateResponse(
             request,
@@ -172,7 +208,6 @@ def login_submit(
             {"next": _safe_next(next), "error": "E-mail ou senha inválidos."},
             status_code=401,
         )
-    ip = request.client.host if request.client else None
     token, _csrf = auth.create_session(conn, user["id"], ip)
     resp = RedirectResponse(_safe_next(next), status_code=303)
     resp.set_cookie(
@@ -201,10 +236,25 @@ def logout(
 
 
 # ----------------------------------------------------------------------------
+# Início: escolhe o workspace (vai direto se houver só um)
+# ----------------------------------------------------------------------------
+@app.get("/", response_class=HTMLResponse)
+def home(request: Request,
+         identity: dict[str, object] = Depends(current_identity),
+         conn: psycopg.Connection = Depends(get_conn)):
+    items = auth.user_workspaces(conn, str(identity["email"]))
+    if len(items) == 1:
+        return RedirectResponse(f"/w/{items[0]['workspace_id']}/board", status_code=303)
+    return templates.TemplateResponse(request, "home.html", {
+        "items": items, "user": identity["email"], "csrf": identity.get("csrf") or "",
+    })
+
+
+# ----------------------------------------------------------------------------
 # Atalho de desenvolvimento (desligado em produção)
 # ----------------------------------------------------------------------------
 @app.get("/dev/login")
-def dev_login(email: str, next: str = "/health"):
+def dev_login(email: str, next: str = "/"):
     if not _dev_auth_enabled() or not next.startswith("/") or next.startswith("//"):
         raise HTTPException(404)
     resp = RedirectResponse(next, status_code=303)
@@ -248,11 +298,13 @@ async def checkin_submit(request: Request, token: str, conn: psycopg.Connection 
 
 
 # ----------------------------------------------------------------------------
-# Painel (link fixo; mostra só semanas aprovadas)
+# Painel (link fixo; só semanas aprovadas; login + vínculo com o workspace)
 # ----------------------------------------------------------------------------
 @app.get("/w/{workspace_id}/board", response_class=HTMLResponse)
 def board_page(request: Request, workspace_id: uuid.UUID, week: str | None = None,
+               identity: dict[str, object] = Depends(current_identity),
                conn: psycopg.Connection = Depends(get_conn)):
+    _require_member(conn, workspace_id, str(identity["email"]))
     weeks = weekly.board(conn, workspace_id)
     selected = next((w for w in weeks if week and str(w["period_start"]) == week), weeks[0] if weeks else None)
     return templates.TemplateResponse(request, "board.html", {

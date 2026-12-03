@@ -31,7 +31,11 @@ def hash_password(password: str) -> str:
 
 def verify_password(password_hash: str | None, password: str) -> bool:
     if not password_hash:
-        _hasher.verify(_DUMMY_HASH, password)
+        # Mesmo custo de uma verificação real; o resultado é sempre "não confere".
+        try:
+            _hasher.verify(_DUMMY_HASH, password)
+        except VerifyMismatchError:
+            pass
         return False
     try:
         return _hasher.verify(password_hash, password)
@@ -66,10 +70,7 @@ def create_session(
     """Cria a sessão e devolve (token_do_cookie, token_csrf)."""
     token = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(24)
-    try:
-        ipaddress.ip_address(ip or "")
-    except ValueError:
-        ip = None
+    ip = _valid_ip(ip)
     conn.execute(
         "insert into user_session (token_hash, user_id, csrf_token, expires_at, ip)"
         " values (%s, %s, %s, %s, %s)",
@@ -98,6 +99,69 @@ def delete_session(conn: psycopg.Connection, token: str) -> None:
 def purge_expired_sessions(conn: psycopg.Connection) -> int:
     cur = conn.execute("delete from user_session where expires_at <= now()")
     return cur.rowcount
+
+
+# ----------------------------------------------------------------------------
+# Limite de tentativas (força bruta). Contado no banco: vale para vários processos.
+# ----------------------------------------------------------------------------
+LOGIN_WINDOW = timedelta(minutes=15)
+MAX_FAILS_PER_EMAIL = 5
+MAX_FAILS_PER_IP = 20
+
+
+def _valid_ip(ip: str | None) -> str | None:
+    try:
+        ipaddress.ip_address(ip or "")
+    except ValueError:
+        return None
+    return ip
+
+
+def login_blocked(conn: psycopg.Connection, email: str, ip: str | None) -> bool:
+    """True se o e-mail ou o IP excederam as falhas na janela.
+
+    Um login bem-sucedido zera as falhas anteriores do e-mail e do IP. A resposta
+    é a mesma exista ou não a conta, para não revelar quais e-mails existem.
+    """
+    email = email.strip().lower()
+    since = datetime.now(timezone.utc) - LOGIN_WINDOW
+    row = conn.execute(
+        """
+        select count(*) as n from login_attempt
+         where email = %(email)s and not success and at > %(since)s
+           and at > coalesce((select max(at) from login_attempt
+                               where email = %(email)s and success), '-infinity')
+        """,
+        {"email": email, "since": since},
+    ).fetchone()
+    if row["n"] >= MAX_FAILS_PER_EMAIL:
+        return True
+    ip = _valid_ip(ip)
+    if ip is None:
+        return False
+    row = conn.execute(
+        """
+        select count(*) as n from login_attempt
+         where ip = %(ip)s and not success and at > %(since)s
+           and at > coalesce((select max(at) from login_attempt
+                               where ip = %(ip)s and success), '-infinity')
+        """,
+        {"ip": ip, "since": since},
+    ).fetchone()
+    return row["n"] >= MAX_FAILS_PER_IP
+
+
+def record_login_attempt(conn: psycopg.Connection, email: str, ip: str | None, success: bool) -> None:
+    conn.execute(
+        "insert into login_attempt (email, ip, success) values (%s, %s, %s)",
+        (email.strip().lower(), _valid_ip(ip), success),
+    )
+    # Limpeza barata: nada com mais de um dia é usado.
+    conn.execute("delete from login_attempt where at < now() - interval '1 day'")
+
+
+def user_workspaces(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:
+    return conn.execute("select * from user_workspaces(%s)", (email,)).fetchall()
 
 
 def csrf_ok(expected: str | None, received: str | None) -> bool:
