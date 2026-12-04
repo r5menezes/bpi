@@ -32,6 +32,7 @@ from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from bpi.blueprints.weekly_report import service as weekly
 from bpi.core import workspaces
@@ -264,15 +265,25 @@ def dev_login(email: str, next: str = "/"):
 # ----------------------------------------------------------------------------
 # Check-in
 # ----------------------------------------------------------------------------
-def _checkin_vars(ctx: dict, token: str, error: str | None) -> dict:
-    """Prazo exibido: o da revisão, se a pessoa foi chamada a corrigir; senão, o da rodada."""
+def _checkin_vars(ctx: dict, token: str, error: str | None,
+                  submitted: tuple[list[str], str] | None = None) -> dict:
+    """Prazo exibido: o da revisão, se a pessoa foi chamada a corrigir; senão, o da rodada.
+
+    O formulário vem preenchido com o que a pessoa acabou de enviar (se deu erro) ou com
+    a última resposta registrada (para corrigir sem reescrever tudo).
+    """
+    now = now_utc()
     deadline = ctx["revision_deadline_at"] if ctx["in_revision"] else ctx["deadline_at"]
-    in_grace = (not ctx["in_revision"] and ctx["run_status"] == "collecting"
-                and ctx["deadline_at"] <= now_utc() < ctx["close_at"])
+    blocked = weekly.response_block(ctx, now)
+    in_grace = (blocked is None and not ctx["in_revision"]
+                and ctx["deadline_at"] <= now < ctx["close_at"])
+    answers, attention = submitted or (ctx["previous_answers"], ctx["previous_attention"])
+    answers = (list(answers) + [""] * len(ctx["questions"]))[: len(ctx["questions"])]
     return {
         "ctx": ctx, "deadline": _fmt(deadline, ctx["timezone"]),
         "in_grace": in_grace, "late_until": _fmt(ctx["close_at"], ctx["timezone"]),
-        "closed": ctx["run_status"] != "collecting", "token": token, "error": error,
+        "blocked": blocked, "token": token, "error": error,
+        "answers": answers, "attention": attention,
     }
 
 
@@ -292,14 +303,17 @@ async def checkin_submit(request: Request, token: str, conn: psycopg.Connection 
                 if k.startswith("answer_") and k.removeprefix("answer_").isdigit()]
     answers = [v for _, v in sorted(numbered)]
     attention = str(form.get("attention_item") or "")
+    # A rota é async só para ler o formulário; o psycopg é síncrono e record_response
+    # pode esperar o lock da compilação. No threadpool, isso não trava o event loop.
     try:
-        weekly.record_response(conn, token, answers, attention, now_utc())
+        await run_in_threadpool(weekly.record_response, conn, token, answers, attention, now_utc())
     except weekly.NotFound:
         raise HTTPException(404, "Link inválido ou expirado.")
     except (weekly.CycleClosed, ValueError) as exc:
-        ctx = weekly.checkin_context(conn, token)
-        return templates.TemplateResponse(request, "checkin.html", _checkin_vars(ctx, token, str(exc)),
-                                          status_code=400)
+        ctx = await run_in_threadpool(weekly.checkin_context, conn, token)
+        return templates.TemplateResponse(
+            request, "checkin.html", _checkin_vars(ctx, token, str(exc), (answers, attention)),
+            status_code=400)
     return templates.TemplateResponse(request, "thanks.html", {})
 
 

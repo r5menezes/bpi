@@ -97,7 +97,14 @@ def delete_session(conn: psycopg.Connection, token: str) -> None:
 
 
 def purge_expired_sessions(conn: psycopg.Connection) -> int:
+    """Remove sessões vencidas (chamado pelo housekeeping do worker)."""
     cur = conn.execute("delete from user_session where expires_at <= now()")
+    return cur.rowcount
+
+
+def purge_old_login_attempts(conn: psycopg.Connection, keep: timedelta = timedelta(days=1)) -> int:
+    """Remove tentativas de login antigas (só a janela de LOGIN_WINDOW é usada)."""
+    cur = conn.execute("delete from login_attempt where at < now() - %s", (keep,))
     return cur.rowcount
 
 
@@ -213,8 +220,6 @@ def record_login_attempt(conn: psycopg.Connection, email: str, ip: str | None, s
         "insert into login_attempt (email, ip, success) values (%s, %s, %s)",
         (email.strip().lower(), _valid_ip(ip), success),
     )
-    # Limpeza barata: nada com mais de um dia é usado.
-    conn.execute("delete from login_attempt where at < now() - interval '1 day'")
 
 
 def user_workspaces(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:

@@ -1,9 +1,9 @@
 """Define (ou troca) a senha de um usuário já cadastrado.
 
 Uso (conexão de administração, com o dono das tabelas):
-  python scripts/set_password.py gestor@empresa.com
-  python scripts/set_password.py gestor@empresa.com 'senha-forte'   # evite: fica no shell history
-  BPI_NEW_PASSWORD='...' python scripts/set_password.py gestor@empresa.com
+  python scripts/set_password.py luiza@exemplo.com.br
+  python scripts/set_password.py luiza@exemplo.com.br 'senha-forte'   # evite: fica no shell history
+  BPI_NEW_PASSWORD='...' python scripts/set_password.py luiza@exemplo.com.br
 """
 from __future__ import annotations
 

@@ -22,6 +22,7 @@ from bpi.blueprints.weekly_report import service as weekly
 from bpi.channels import connectors_from_env
 from bpi.core import dispatcher, queue
 from bpi.db import worker_connect
+from bpi.web import auth
 
 log = logging.getLogger("bpi.worker")
 
@@ -80,39 +81,80 @@ def run_once(conn: psycopg.Connection, now: datetime, worker_id: str = "worker")
     return True
 
 
+RECONNECT_DELAY = 10  # segundos entre tentativas de reconectar ao banco
+TICK_INTERVAL = 60    # segundos entre ticks (agendador + manutenção)
+
+
+def _guard(conn: psycopg.Connection, what: str) -> None:
+    """Chamado dentro de `except`: registra a falha; conexão quebrada sobe para reconectar."""
+    if conn.broken or conn.closed:
+        raise
+    log.exception("falha no %s", what)
+
+
+def housekeeping(conn: psycopg.Connection, now: datetime) -> None:
+    """Manutenção periódica: jobs travados, outbox, sessões e tentativas de login antigas."""
+    queue.recover_stale(conn, now)
+    dispatcher.housekeeping(conn, now)
+    auth.purge_expired_sessions(conn)
+    auth.purge_old_login_attempts(conn)
+
+
+def cycle(
+    conn: psycopg.Connection, connectors: dict, worker_id: str, last_tick: float, now: datetime
+) -> float:
+    """Uma volta do laço do worker. Devolve o instante (monotônico) do último tick.
+
+    Falha de um job, do tick ou do despachante é registrada e o laço segue; conexão
+    quebrada (banco reiniciou, rede caiu) sobe como `psycopg.OperationalError`.
+    """
+    if time.monotonic() - last_tick > TICK_INTERVAL:
+        try:
+            housekeeping(conn, now)
+            tick_schedules(conn, now)
+        except Exception:  # noqa: BLE001
+            _guard(conn, "tick do worker")
+        last_tick = time.monotonic()
+    try:
+        while run_once(conn, utcnow(), worker_id):
+            pass
+    except Exception:  # noqa: BLE001
+        _guard(conn, "executor de jobs")
+    try:
+        while sum(dispatcher.dispatch_once(conn, connectors, utcnow()).values()):
+            pass
+    except Exception:  # noqa: BLE001
+        _guard(conn, "despachante")
+    return last_tick
+
+
+def _check_privileges(conn: psycopg.Connection) -> None:
+    priv = conn.execute(
+        "select rolsuper or rolbypassrls as ok from pg_roles where rolname = current_user"
+    ).fetchone()
+    if not priv or not priv["ok"]:
+        raise SystemExit(
+            "O worker precisa de um papel com BYPASSRLS (ex.: bpi_worker como LOGIN). "
+            "Configure BPI_WORKER_DATABASE_URL."
+        )
+
+
 def main() -> None:
     logging.basicConfig(level=os.environ.get("BPI_LOG_LEVEL", "INFO"))
     worker_id = f"{socket.gethostname()}:{os.getpid()}"
-    with worker_connect() as conn:
-        priv = conn.execute(
-            "select rolsuper or rolbypassrls as ok from pg_roles where rolname = current_user"
-        ).fetchone()
-        if not priv or not priv["ok"]:
-            raise SystemExit(
-                "O worker precisa de um papel com BYPASSRLS (ex.: bpi_worker como LOGIN). "
-                "Configure BPI_WORKER_DATABASE_URL."
-            )
-        connectors = connectors_from_env()
-        log.info("canais com conector: %s", ", ".join(f"{c}={k.name}" for c, k in connectors.items()) or "nenhum")
-        last_tick = 0.0
-        while True:
-            now = utcnow()
-            if time.monotonic() - last_tick > 60:
-                try:
-                    queue.recover_stale(conn, now)
-                    dispatcher.housekeeping(conn, now)
-                    tick_schedules(conn, now)
-                except Exception:  # noqa: BLE001 — o loop do worker não pode morrer
-                    log.exception("falha no tick do worker")
-                last_tick = time.monotonic()
-            while run_once(conn, utcnow(), worker_id):
-                pass
-            try:
-                while sum(dispatcher.dispatch_once(conn, connectors, utcnow()).values()):
-                    pass
-            except Exception:  # noqa: BLE001
-                log.exception("falha no despachante")
-            time.sleep(5)
+    connectors = connectors_from_env()
+    log.info("canais com conector: %s", ", ".join(f"{c}={k.name}" for c, k in connectors.items()) or "nenhum")
+    last_tick = 0.0
+    while True:  # reconecta se o banco cair; só um papel sem BYPASSRLS encerra o worker
+        try:
+            with worker_connect() as conn:
+                _check_privileges(conn)
+                while True:
+                    last_tick = cycle(conn, connectors, worker_id, last_tick, utcnow())
+                    time.sleep(5)
+        except (psycopg.OperationalError, psycopg.InterfaceError):
+            log.exception("conexão com o banco perdida; nova tentativa em %ss", RECONNECT_DELAY)
+            time.sleep(RECONNECT_DELAY)
 
 
 if __name__ == "__main__":

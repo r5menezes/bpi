@@ -1,8 +1,8 @@
 """Cria um usuário com senha e o vincula a um workspace.
 
 Exemplos:
-  python scripts/create_user.py gestor@empresa.com "Maria" --workspace "Empresa X" --role gestor
-  python scripts/create_user.py ana@empresa.com "Ana" --workspace-id <uuid> --role operador
+  python scripts/create_user.py luiza@exemplo.com.br "Luiza" --workspace "Empresa Demo" --role gestor
+  python scripts/create_user.py ana@exemplo.com.br "Ana" --workspace-id <uuid> --role operador
 
 A senha vem de BPI_NEW_PASSWORD ou é pedida no terminal.
 """

@@ -52,14 +52,14 @@ def _entries():
         E("João Pedro", "Operações", "web", S.PENDING),
         E("José", "Financeiro", "email", S.LATE, "Conciliação 90%.", sp(11, 18, 40)),
         E("Maria", "Comercial", "web", S.SUBMITTED, "Renovação X.", sp(11, 11), "Termos da renovação"),
-        E("Zeca", "Jurídico", "email", S.SUBMITTED, "Contrato revisado.", sp(11, 9)),
+        E("Pedro", "Jurídico", "email", S.SUBMITTED, "Contrato revisado.", sp(11, 9)),
         E("Ana", "Marketing", "email", S.SUBMITTED, "Campanha no ar.", sp(11, 16)),
     ]
 
 
 def test_ordem_fixa_frentes_configuradas_primeiro():
     ordered = L.order_entries(_entries(), ["Comercial", "Financeiro", "Operações", "Marketing"])
-    assert [e.name for e in ordered] == ["Maria", "José", "João Pedro", "Ana", "Zeca"]
+    assert [e.name for e in ordered] == ["Maria", "José", "João Pedro", "Ana", "Pedro"]
 
 
 def test_kpis_e_relatorio():

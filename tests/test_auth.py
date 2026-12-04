@@ -27,15 +27,15 @@ def _csrf(html: str) -> str:
 
 
 def test_login_sessao_csrf_e_logout(client, conn, workspace):
-    auth.set_password(conn, "gestor@exemplo.com.br", PASSWORD)
+    auth.set_password(conn, "luiza@exemplo.com.br", PASSWORD)
 
     assert client.get("/login").status_code == 200
-    bad = client.post("/login", data={"email": "gestor@exemplo.com.br", "password": "errada"})
+    bad = client.post("/login", data={"email": "luiza@exemplo.com.br", "password": "errada"})
     assert bad.status_code == 401 and "inválidos" in bad.text
 
     ok = client.post(
         "/login",
-        data={"email": "gestor@exemplo.com.br", "password": PASSWORD, "next": "/w/x"},
+        data={"email": "luiza@exemplo.com.br", "password": PASSWORD, "next": "/w/x"},
         follow_redirects=False,
     )
     assert ok.status_code == 303 and ok.headers["location"] == "/w/x"
@@ -78,12 +78,12 @@ def test_next_nao_permite_redirect_externo():
 
 
 def test_usuario_de_outro_workspace_recebe_403(client, conn, workspace):
-    auth.set_password(conn, "gestor@exemplo.com.br", PASSWORD)
+    auth.set_password(conn, "luiza@exemplo.com.br", PASSWORD)
     outro = create_workspace(conn, "Outra Empresa")
-    add_member(conn, outro, "outra@exemplo.com.br", "Francisca", "gestor")
-    auth.set_password(conn, "outra@exemplo.com.br", PASSWORD)
+    add_member(conn, outro, "francisca@exemplo.com.br", "Francisca", "gestor")
+    auth.set_password(conn, "francisca@exemplo.com.br", PASSWORD)
 
-    client.post("/login", data={"email": "gestor@exemplo.com.br", "password": PASSWORD})
+    client.post("/login", data={"email": "luiza@exemplo.com.br", "password": PASSWORD})
     assert client.get(f"/w/{workspace}/approvals").status_code == 200
     assert client.get(f"/w/{outro}/approvals").status_code == 403
 
@@ -113,31 +113,31 @@ def test_painel_exige_login_e_vinculo(client, conn, workspace):
     assert r.headers["location"] == f"/login?next=/w/{workspace}/board%3Fweek%3D2026-12-07"
 
     outro = create_workspace(conn, "Outra Empresa")
-    add_member(conn, outro, "outra@exemplo.com.br", "Francisca", "visualizador")
-    auth.set_password(conn, "outra@exemplo.com.br", PASSWORD)
-    client.post("/login", data={"email": "outra@exemplo.com.br", "password": PASSWORD})
+    add_member(conn, outro, "francisca@exemplo.com.br", "Francisca", "visualizador")
+    auth.set_password(conn, "francisca@exemplo.com.br", PASSWORD)
+    client.post("/login", data={"email": "francisca@exemplo.com.br", "password": PASSWORD})
     assert client.get(f"/w/{workspace}/board").status_code == 403
     assert client.get(f"/w/{outro}/board").status_code == 200
 
 
 def test_inicio_leva_ao_workspace_ou_lista(client, conn, workspace):
-    auth.set_password(conn, "gestor@exemplo.com.br", PASSWORD)
-    r = client.post("/login", data={"email": "gestor@exemplo.com.br", "password": PASSWORD},
+    auth.set_password(conn, "luiza@exemplo.com.br", PASSWORD)
+    r = client.post("/login", data={"email": "luiza@exemplo.com.br", "password": PASSWORD},
                     follow_redirects=False)
     assert r.headers["location"] == "/"
     r = client.get("/", follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == f"/w/{workspace}/board"
 
     outro = create_workspace(conn, "Outra Empresa")
-    add_member(conn, outro, "gestor@exemplo.com.br", "Luiza", "visualizador")
+    add_member(conn, outro, "luiza@exemplo.com.br", "Luiza", "visualizador")
     page = client.get("/")
     assert page.status_code == 200 and "Empresa Demo" in page.text and "Outra Empresa" in page.text
 
 
 def test_login_bloqueia_apos_falhas_e_libera_apos_sucesso(client, conn, workspace):
-    auth.set_password(conn, "gestor@exemplo.com.br", PASSWORD)
+    auth.set_password(conn, "luiza@exemplo.com.br", PASSWORD)
     login = lambda pwd: client.post(  # noqa: E731
-        "/login", data={"email": "Gestor@exemplo.com.br", "password": pwd}, follow_redirects=False)
+        "/login", data={"email": "Luiza@exemplo.com.br", "password": pwd}, follow_redirects=False)  # convencao: ok (maiúsculas)
 
     # Sucesso zera a contagem anterior.
     for _ in range(auth.MAX_FAILS_PER_EMAIL - 1):
@@ -147,7 +147,7 @@ def test_login_bloqueia_apos_falhas_e_libera_apos_sucesso(client, conn, workspac
         assert login("errada").status_code == 401
     # Bloqueado: nem a senha certa entra; a resposta não revela se a conta existe.
     assert login(PASSWORD).status_code == 429
-    r = client.post("/login", data={"email": "nao-existe@exemplo.com.br", "password": "x"})
+    r = client.post("/login", data={"email": "pedro@exemplo.com.br", "password": "x"})
     assert r.status_code == 401
     # Passada a janela, volta a aceitar.
     conn.execute("update login_attempt set at = at - interval '16 minutes'")
@@ -156,27 +156,27 @@ def test_login_bloqueia_apos_falhas_e_libera_apos_sucesso(client, conn, workspac
 
 def test_limite_por_ip_nao_e_zerado_por_sucesso(conn, workspace, monkeypatch):
     monkeypatch.setattr(auth, "MAX_FAILS_PER_IP", 3)
-    for i in range(3):
-        auth.record_login_attempt(conn, f"u{i}@exemplo.com.br", "10.0.0.1", False)
-    assert auth.login_blocked(conn, "novo@exemplo.com.br", "10.0.0.1")
-    assert not auth.login_blocked(conn, "novo@exemplo.com.br", "10.0.0.2")
+    for nome in ("maria", "jose", "ana"):
+        auth.record_login_attempt(conn, f"{nome}@exemplo.com.br", "10.0.0.1", False)
+    assert auth.login_blocked(conn, "antonio@exemplo.com.br", "10.0.0.1")
+    assert not auth.login_blocked(conn, "antonio@exemplo.com.br", "10.0.0.2")
     # Sucesso de outra conta no mesmo IP não apaga o histórico do IP: senão
     # bastaria intercalar um login válido para testar senhas indefinidamente.
-    auth.record_login_attempt(conn, "ok@exemplo.com.br", "10.0.0.1", True)
-    assert auth.login_blocked(conn, "novo@exemplo.com.br", "10.0.0.1")
+    auth.record_login_attempt(conn, "francisco@exemplo.com.br", "10.0.0.1", True)
+    assert auth.login_blocked(conn, "antonio@exemplo.com.br", "10.0.0.1")
     # O sucesso continua zerando o contador do próprio e-mail.
-    assert not auth.login_blocked(conn, "ok@exemplo.com.br", "10.0.0.2")
+    assert not auth.login_blocked(conn, "francisco@exemplo.com.br", "10.0.0.2")
 
 
 def test_attempt_login_registra_antes_de_verificar(conn, workspace):
-    auth.set_password(conn, "gestor@exemplo.com.br", PASSWORD)
+    auth.set_password(conn, "luiza@exemplo.com.br", PASSWORD)
 
-    user, blocked = auth.attempt_login(conn, "gestor@exemplo.com.br", "errada", "10.0.0.9")
+    user, blocked = auth.attempt_login(conn, "luiza@exemplo.com.br", "errada", "10.0.0.9")
     assert user is None and blocked is False
     row = conn.execute("select success from login_attempt order by id desc limit 1").fetchone()
     assert row["success"] is False
 
-    user, blocked = auth.attempt_login(conn, "gestor@exemplo.com.br", PASSWORD, "10.0.0.9")
+    user, blocked = auth.attempt_login(conn, "luiza@exemplo.com.br", PASSWORD, "10.0.0.9")
     assert user is not None and blocked is False
     row = conn.execute("select success from login_attempt order by id desc limit 1").fetchone()
     assert row["success"] is True
@@ -191,12 +191,12 @@ def test_login_concorrente_respeita_o_limite(conn, workspace):
     from psycopg.rows import dict_row
 
     dsn = os.environ["BPI_TEST_DATABASE_URL"]
-    auth.set_password(conn, "gestor@exemplo.com.br", PASSWORD)
+    auth.set_password(conn, "luiza@exemplo.com.br", PASSWORD)
 
     def attempt(_):
         c = psycopg.connect(dsn, row_factory=dict_row, autocommit=True)
         try:
-            _, blocked = auth.attempt_login(c, "gestor@exemplo.com.br", "errada", "10.9.9.9")
+            _, blocked = auth.attempt_login(c, "luiza@exemplo.com.br", "errada", "10.9.9.9")
             return blocked
         finally:
             c.close()
@@ -209,14 +209,14 @@ def test_login_concorrente_respeita_o_limite(conn, workspace):
 
 
 def test_tentativa_bloqueada_nao_conta_como_falha(conn, workspace):
-    auth.set_password(conn, "gestor@exemplo.com.br", PASSWORD)
+    auth.set_password(conn, "luiza@exemplo.com.br", PASSWORD)
     for _ in range(auth.MAX_FAILS_PER_EMAIL):
-        assert auth.attempt_login(conn, "gestor@exemplo.com.br", "errada", "10.0.0.5")[1] is False
+        assert auth.attempt_login(conn, "luiza@exemplo.com.br", "errada", "10.0.0.5")[1] is False
     # Insistir durante o bloqueio não prolonga nem infla o contador do IP.
     for _ in range(10):
-        assert auth.attempt_login(conn, "gestor@exemplo.com.br", PASSWORD, "10.0.0.5")[1] is True
+        assert auth.attempt_login(conn, "luiza@exemplo.com.br", PASSWORD, "10.0.0.5")[1] is True
     fails = conn.execute("select count(*) as n from login_attempt where not success").fetchone()["n"]
     assert fails == auth.MAX_FAILS_PER_EMAIL
     conn.execute("update login_attempt set at = at - interval '16 minutes'")
-    user, blocked = auth.attempt_login(conn, "gestor@exemplo.com.br", PASSWORD, "10.0.0.5")
+    user, blocked = auth.attempt_login(conn, "luiza@exemplo.com.br", PASSWORD, "10.0.0.5")
     assert user is not None and not blocked

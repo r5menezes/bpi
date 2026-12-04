@@ -191,16 +191,45 @@ def checkin_context(conn: psycopg.Connection, token: str) -> dict[str, Any]:
         row = conn.execute(
             "select q.participant_name, q.workstream, c.questions, c.deadline_at, c.close_at, c.week_start,"
             " run.status as run_status, w.name as workspace_name, w.timezone,"
-            " q.revision_requested_at, c.revision_deadline_at, c.revision_comment"
+            " q.revision_requested_at, c.revision_round, c.revision_deadline_at, c.revision_comment,"
+            " last.answers as last_answers, last.attention_item as last_attention"
             " from checkin_request q join checkin_cycle c on c.id = q.cycle_id"
             " join workflow_run run on run.id = c.run_id join workspace w on w.id = q.workspace_id"
+            " left join lateral (select x.answers, x.attention_item from checkin_response x"
+            "   where x.request_id = q.id order by x.received_at desc, x.created_at desc limit 1) last on true"
             " where q.id = %s",
             (ref["request_id"],),
         ).fetchone()
         ctx = dict(row)
         # Quem foi chamado a corrigir vê o comentário do gestor e o novo prazo.
         ctx["in_revision"] = ctx["revision_requested_at"] is not None and ctx["run_status"] == "collecting"
+        # Última resposta, alinhada às perguntas: corrigir não obriga a reescrever tudo.
+        by_question = {p["question"]: p["answer"] for p in (ctx.pop("last_answers") or [])}
+        ctx["previous_answers"] = [by_question.get(q, "") for q in ctx["questions"]]
+        ctx["previous_attention"] = ctx.pop("last_attention") or ""
         return ctx
+
+
+def response_block(ctx: dict[str, Any], now: datetime) -> str | None:
+    """Motivo pelo qual a pessoa não pode responder agora; None se pode.
+
+    Regra única para a página e para a gravação. Vale o horário, não só o status:
+    entre o fim da janela e o worker compilar, nada mais entra.
+    - Rodada normal: até o fim da carência (`close_at`).
+    - Rodada devolvida: só quem o gestor chamou, e só até o prazo da correção.
+    """
+    if ctx["run_status"] != "collecting":
+        return "Esta rodada já foi fechada para revisão."
+    if ctx["revision_round"] > 0:
+        if ctx["revision_requested_at"] is None:
+            return ("O relatório desta semana está em revisão pelo gestor; "
+                    "só quem foi chamado para corrigir pode enviar agora.")
+        if now >= ctx["revision_deadline_at"]:
+            return "O prazo para a correção terminou."
+        return None
+    if now >= ctx["close_at"]:
+        return "O prazo desta rodada terminou."
+    return None
 
 
 def record_response(
@@ -215,13 +244,15 @@ def record_response(
     ref = _lookup(conn, token)
     with workspace_tx(conn, ref["workspace_id"]):
         ctx = conn.execute(
-            "select c.id as cycle_id, c.questions, c.revision_round, run.id as run_id, run.status"
+            "select c.id as cycle_id, c.questions, c.revision_round, c.revision_deadline_at, c.close_at,"
+            " q.revision_requested_at, run.id as run_id, run.status as run_status"
             " from checkin_request q join checkin_cycle c on c.id = q.cycle_id"
             " join workflow_run run on run.id = c.run_id where q.id = %s for update of run",
             (ref["request_id"],),
         ).fetchone()
-        if ctx["status"] != "collecting":
-            raise CycleClosed("Esta rodada já foi fechada para revisão.")
+        blocked = response_block(ctx, now)
+        if blocked:
+            raise CycleClosed(blocked)
         questions = ctx["questions"]
         if len(answers) != len(questions):
             raise ValueError("Número de respostas diferente do número de perguntas.")
@@ -450,7 +481,7 @@ def decide(
     """Decide uma aprovação. Devolve PUBLISHED, SCHEDULED ou RETURNED.
 
     Ao devolver, `comment` é obrigatório (vai para quem corrige) e `return_to` lista
-    os participantes que devem corrigir; vazio = todos.
+    os participantes que devem corrigir (pelo menos um; só eles podem reenviar).
     """
     try:
         return _decide(conn, workspace_id, approval_id, actor_email, approve, now, comment, return_to or [])
@@ -493,6 +524,8 @@ def _decide(
             raise InvalidState(f"Aprovação já decidida ({appr['status']}).")
         if not approve and not comment:
             raise ValueError("Para devolver, escreva o que precisa ser corrigido.")
+        if not approve and not any(n.strip() for n in return_to):
+            raise ValueError("Para devolver, marque quem deve corrigir.")
         if comment and len(comment) > 500:
             raise ValueError("O comentário pode ter no máximo 500 caracteres.")
 
@@ -561,7 +594,7 @@ def _return_for_revision(
         (cycle["id"],),
     ).fetchall()
     wanted = {n.strip().lower() for n in return_to if n.strip()}
-    chosen = [r for r in requests if not wanted or r["participant_name"].strip().lower() in wanted]
+    chosen = [r for r in requests if r["participant_name"].strip().lower() in wanted]
     unknown = wanted - {r["participant_name"].strip().lower() for r in requests}
     if unknown or not chosen:
         raise ValueError("Escolha participantes desta rodada para corrigir.")

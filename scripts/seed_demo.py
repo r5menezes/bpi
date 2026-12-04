@@ -26,7 +26,7 @@ PARAMS = {
         {"name": "Ana", "contact": "ana@demo.com.br", "channel": "email", "workstream": "Marketing"},
     ],
     "recipients": ["diretoria@demo.com.br"],
-    "approver_emails": ["gestor@demo.com.br"],
+    "approver_emails": ["luiza@demo.com.br"],
     "workstream_order": ["Comercial", "Financeiro", "Operações", "Marketing"],
 }
 
@@ -56,18 +56,18 @@ def simulate_week(conn, ws, week_start: date, approve: bool) -> None:
         pass
     if approve:
         appr = weekly.pending_approvals(conn, ws)[0]
-        weekly.decide(conn, ws, appr["id"], "gestor@demo.com.br", True, at(week_start + timedelta(days=7), (8, 30)))
+        weekly.decide(conn, ws, appr["id"], "luiza@demo.com.br", True, at(week_start + timedelta(days=7), (8, 30)))
 
 
 if __name__ == "__main__":
     with connect() as conn:
         ws = create_workspace(conn, "Empresa Demo")
-        add_member(conn, ws, "gestor@demo.com.br", "Gestora Demo", "gestor")
-        set_password(conn, "gestor@demo.com.br", DEMO_PASSWORD)
+        add_member(conn, ws, "luiza@demo.com.br", "Luiza", "gestor")
+        set_password(conn, "luiza@demo.com.br", DEMO_PASSWORD)
         save_config(conn, ws, L.BLUEPRINT_ID, L.WeeklyParams.model_validate(PARAMS).model_dump(mode="json"))
         last_monday = L.week_start_of(date.today()) - timedelta(days=7)
         simulate_week(conn, ws, last_monday - timedelta(days=7), approve=True)
         simulate_week(conn, ws, last_monday, approve=False)
         print(f"Workspace demo: {ws}")
         print(f"Painel:      /w/{ws}/board")
-        print(f"Aprovações:  /login  (gestor@demo.com.br / {DEMO_PASSWORD})")
+        print(f"Aprovações:  /login  (luiza@demo.com.br / {DEMO_PASSWORD})")

@@ -7,21 +7,22 @@
 {% if in_grace %}
   <div class="card attention">O prazo terminou, mas ainda recebemos sua atualização até {{ late_until }}. Ela entra marcada como “Entregue com atraso”.</div>
 {% endif %}
-{% if ctx.in_revision and not closed %}
+{% if ctx.in_revision and not blocked %}
   <div class="card attention"><b>O gestor pediu um ajuste:</b>
     <p>“{{ ctx.revision_comment }}”</p>
-    <p class="muted">Envie a versão corrigida abaixo; ela substitui a anterior no relatório.</p></div>
+    <p class="muted">Sua última resposta já está no formulário: ajuste o que for preciso e envie.
+       A nova versão substitui a anterior no relatório.</p></div>
 {% endif %}
-{% if closed %}
-  <div class="card">Esta rodada já foi fechada para revisão. A próxima chega na sexta.</div>
+{% if blocked %}
+  <div class="card">{{ blocked }}</div>
 {% else %}
 <form method="post" class="card">
   {% for q in ctx.questions %}
     <label for="a{{ loop.index0 }}">{{ q }}</label>
-    <textarea id="a{{ loop.index0 }}" name="answer_{{ loop.index0 }}" maxlength="3000"></textarea>
+    <textarea id="a{{ loop.index0 }}" name="answer_{{ loop.index0 }}" maxlength="3000">{{ answers[loop.index0] }}</textarea>
   {% endfor %}
   <label for="att">Precisa de decisão da liderança? (opcional)</label>
-  <input id="att" type="text" name="attention_item" maxlength="500" placeholder="Ex.: termos da renovação do cliente X até quinta">
+  <input id="att" type="text" name="attention_item" maxlength="500" value="{{ attention }}" placeholder="Ex.: termos da renovação do cliente X até quinta">
   <p class="muted">Seu texto entra no relatório com as suas palavras. Ninguém sênior vê nada antes da revisão do gestor.</p>
   <button type="submit">Enviar atualização</button>
 </form>

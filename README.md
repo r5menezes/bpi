@@ -42,8 +42,8 @@ O seed imprime o workspace e a senha (`BPI_DEMO_PASSWORD`, padrão `demo1234`). 
 usuários reais:
 
 ```bash
-python scripts/create_user.py gestor@empresa.com "Maria" --workspace "Empresa X" --role gestor
-python scripts/set_password.py gestor@empresa.com       # trocar a senha depois
+python scripts/create_user.py luiza@exemplo.com.br "Luiza" --workspace "Empresa Demo" --role gestor
+python scripts/set_password.py luiza@exemplo.com.br       # trocar a senha depois
 ```
 
 Testes (usam um banco **descartável** terminado em `_test`; o schema é recriado a cada teste):

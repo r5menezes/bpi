@@ -1,11 +1,12 @@
 """Despachante do outbox e conectores de canal."""
 import os
+import smtplib
 import threading
 from datetime import timedelta
 
 import pytest
 
-from bpi.channels import ConfigError, PermanentError, connectors_from_env
+from bpi.channels import ConfigError, OutboundMessage, PermanentError, connectors_from_env
 from bpi.channels.console import ConsoleConnector
 from bpi.channels.smtp import SmtpConnector
 from bpi.core import dispatcher
@@ -29,7 +30,7 @@ class Fake:
         return f"ref-{len(self.sent)}"
 
 
-def _queue(conn, ws, channel="email", recipient="a@exemplo.com.br", n=1):
+def _queue(conn, ws, channel="email", recipient="maria@exemplo.com.br", n=1):
     with workspace_tx(conn, ws):
         ids = [queue_message(conn, ws, recipient, f"Assunto {i}", "corpo", channel=channel) for i in range(n)]
     # As mensagens nasceram "agora" (relógio real); trazemos para a linha do tempo do teste.
@@ -56,7 +57,7 @@ def test_envia_e_registra(conn, workspace):
     assert dispatcher.dispatch_once(conn, {"email": fake}, NOW) == {"sent": 1, "retry": 0, "failed": 0}
     r = _row(conn, mid)
     assert r["status"] == "sent" and r["provider_ref"] == "ref-1" and r["attempts"] == 1
-    assert fake.sent[0].recipient == "a@exemplo.com.br" and fake.sent[0].id == str(mid)
+    assert fake.sent[0].recipient == "maria@exemplo.com.br" and fake.sent[0].id == str(mid)
     assert dispatcher.dispatch_once(conn, {"email": fake}, NOW)["sent"] == 0      # não reenvia
 
 
@@ -140,7 +141,7 @@ def test_publicacao_envia_o_painel_aos_destinatarios(conn, workspace):
     run_id = conn.execute("select id from workflow_run").fetchone()["id"]
     weekly.compile_cycle(conn, workspace, run_id, sp(13, 23, 59))
     appr = weekly.pending_approvals(conn, workspace)[0]
-    weekly.decide(conn, workspace, appr["id"], "gestor@exemplo.com.br", True, sp(14, 9))
+    weekly.decide(conn, workspace, appr["id"], "luiza@exemplo.com.br", True, sp(14, 9))
     msg = conn.execute("select * from outbox_message where recipient = 'diretoria@exemplo.com.br'").fetchone()
     assert msg["subject"].startswith("Relatório semanal — semana de 07/12")
     assert "RESUMO EXECUTIVO" in msg["body"] and "Fechei 2 contratos." in msg["body"]
@@ -151,7 +152,47 @@ def test_integracao_mailpit(conn, workspace):
     import httpx
 
     api = os.environ.get("BPI_MAILPIT_API", "http://127.0.0.1:8025")
-    (mid,) = _queue(conn, workspace, recipient="mailpit-teste@exemplo.com.br")
+    (mid,) = _queue(conn, workspace, recipient="maria.jose@exemplo.com.br")
     assert dispatcher.dispatch_once(conn, {"email": SmtpConnector.from_env()}, NOW)["sent"] == 1
-    found = httpx.get(f"{api}/api/v1/search", params={"query": f"to:mailpit-teste@exemplo.com.br"}).json()
+    found = httpx.get(f"{api}/api/v1/search", params={"query": f"to:maria.jose@exemplo.com.br"}).json()
     assert any(m["MessageID"] == f"{mid}@bpi.local" for m in found["messages"])
+
+
+class _FakeSMTP:
+    """smtplib.SMTP de mentira: responde ao envio com o erro configurado."""
+
+    error: Exception | None = None
+
+    def __init__(self, *a, **kw):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def login(self, *a):
+        pass
+
+    def send_message(self, msg):
+        if self.error:
+            raise self.error
+
+
+@pytest.mark.parametrize("error, permanente", [
+    (smtplib.SMTPAuthenticationError(535, b"credenciais invalidas"), False),
+    (smtplib.SMTPSenderRefused(530, b"auth required", "nao-responda@exemplo.com.br"), False),
+    (smtplib.SMTPDataError(550, b"mailbox unavailable"), True),
+    (smtplib.SMTPDataError(451, b"tente depois"), False),
+])
+def test_smtp_erro_de_autenticacao_nao_descarta_a_mensagem(monkeypatch, error, permanente):
+    """Senha SMTP errada é configuração: a mensagem fica para nova tentativa."""
+    monkeypatch.setattr(_FakeSMTP, "error", error)
+    monkeypatch.setattr(smtplib, "SMTP", _FakeSMTP)
+    smtp = SmtpConnector(user="luiza@exemplo.com.br", password="x")
+    msg = OutboundMessage(id="1", workspace_id="w", channel="email", recipient="maria@exemplo.com.br",
+                          subject="s", body="b")
+    with pytest.raises(PermanentError if permanente else smtplib.SMTPException) as info:
+        smtp.send(msg)
+    assert isinstance(info.value, PermanentError) == permanente

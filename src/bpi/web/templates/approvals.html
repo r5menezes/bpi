@@ -20,7 +20,7 @@
       <label for="cm{{ loop.index }}">Comentário (obrigatório para devolver; vai para quem corrige)</label>
       <input id="cm{{ loop.index }}" type="text" name="comment" maxlength="500">
       <fieldset class="muted" style="border:0;padding:0;margin:10px 0 0">
-        <legend>Devolver para (nenhum marcado = todos):</legend>
+        <legend>Devolver para (marque quem deve corrigir; só essas pessoas poderão reenviar):</legend>
         {% for e in c.entries %}
           <label style="display:inline-block;font-weight:400;margin:4px 14px 0 0">
             <input type="checkbox" name="return_to" value="{{ e.name }}"> {{ e.name }} <span class="muted">({{ e.status_label }})</span>

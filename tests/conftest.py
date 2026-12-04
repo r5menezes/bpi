@@ -51,7 +51,7 @@ def weekly_params(**overrides) -> dict:
             {"name": "Ana", "contact": "ana@exemplo.com.br", "channel": "email", "workstream": "Marketing"},
         ],
         "recipients": ["diretoria@exemplo.com.br"],
-        "approver_emails": ["gestor@exemplo.com.br"],
+        "approver_emails": ["luiza@exemplo.com.br"],
         "workstream_order": ["Comercial", "Financeiro", "Operações", "Marketing"],
     }
     params.update(overrides)
@@ -61,7 +61,7 @@ def weekly_params(**overrides) -> dict:
 @pytest.fixture
 def workspace(conn):
     ws = create_workspace(conn, "Empresa Demo")
-    add_member(conn, ws, "gestor@exemplo.com.br", "Luiza", "gestor")
-    add_member(conn, ws, "operador@exemplo.com.br", "Carlos", "operador")
+    add_member(conn, ws, "luiza@exemplo.com.br", "Luiza", "gestor")
+    add_member(conn, ws, "carlos@exemplo.com.br", "Carlos", "operador")
     save_config(conn, ws, L.BLUEPRINT_ID, weekly_params())
     return ws

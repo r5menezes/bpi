@@ -4,7 +4,7 @@
     BPI_SMTP_HOST=127.0.0.1   BPI_SMTP_PORT=1025          # Mailpit local
     BPI_SMTP_TLS=none|starttls|ssl                        # produção: starttls (587) ou ssl (465)
     BPI_SMTP_USER=...         BPI_SMTP_PASSWORD=...       # se o provedor exigir
-    BPI_SMTP_FROM="BPI <nao-responda@suaempresa.com.br>"
+    BPI_SMTP_FROM="BPI <nao-responda@exemplo.com.br>"
 """
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from email.message import EmailMessage
 from email.utils import formatdate
 
 from bpi.channels import ConfigError, OutboundMessage, PermanentError
+
+AUTH_CODES = {530, 534, 535}  # autenticação exigida / mecanismo fraco / credenciais inválidas
 
 
 @dataclass
@@ -77,6 +79,11 @@ class SmtpConnector:
         except smtplib.SMTPRecipientsRefused as exc:
             raise PermanentError(f"Destinatário recusado: {exc.recipients}") from exc
         except smtplib.SMTPResponseException as exc:
+            # Autenticação (530/534/535) é problema de configuração do servidor, não da
+            # mensagem: tratar como definitivo descartaria TODA a fila por uma senha errada.
+            # Fica como temporário; depois de corrigida a configuração, o retry entrega.
+            if exc.smtp_code in AUTH_CODES or isinstance(exc, smtplib.SMTPAuthenticationError):
+                raise
             if 500 <= exc.smtp_code < 600:  # 5xx = definitivo; 4xx = temporário
                 raise PermanentError(f"SMTP {exc.smtp_code}: {exc.smtp_error!r}") from exc
             raise
