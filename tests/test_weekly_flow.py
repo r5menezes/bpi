@@ -7,7 +7,17 @@ import pytest
 from bpi import worker
 from bpi.blueprints.weekly_report import service as weekly
 from bpi.core.workspaces import Forbidden
-from conftest import sp
+from conftest import sp, weekly_params
+
+
+@pytest.fixture
+def sem_carencia(conn, workspace):
+    """Workspace com compilação no prazo (sem carência), para testar revisão/publicação."""
+    from bpi.blueprints.weekly_report import logic as L
+    from bpi.core.workspaces import save_config
+
+    save_config(conn, workspace, L.BLUEPRINT_ID, weekly_params(late_until_weekday=None))
+    return workspace
 
 
 def drain(conn, now):
@@ -32,111 +42,230 @@ def answer(text):
 def test_semana_completa(conn, workspace):
     ws = workspace
     # Segunda: agendador abre a rodada; repetir não duplica.
-    assert worker.tick_schedules(conn, sp(23, 10)) == 1
-    worker.tick_schedules(conn, sp(23, 11))
+    assert worker.tick_schedules(conn, sp(7, 10)) == 1
+    worker.tick_schedules(conn, sp(7, 11))
     assert conn.execute("select count(*) as n from workflow_run").fetchone()["n"] == 1
-    assert drain(conn, sp(26, 12)) == 0                       # nada antes de sexta 08:00
+    assert drain(conn, sp(10, 12)) == 0                       # nada antes de sexta 08:00
 
     # Sexta 08:00: pedido privado para cada pessoa.
-    assert drain(conn, sp(27, 8)) == 4
+    assert drain(conn, sp(11, 8)) == 4
     assert len(outbox(conn)) == 4
     tk = tokens(conn)
 
-    weekly.record_response(conn, tk["Priya"], answer("Renovação do cliente X em negociação."),
-                           "Termos da renovação precisam de sim/não até quinta", sp(27, 11, 5))
+    weekly.record_response(conn, tk["Maria"], answer("Renovação do cliente X em negociação."),
+                           "Termos da renovação precisam de sim/não até quinta", sp(11, 11, 5))
 
     # 15:00: lembrete só para quem ainda não respondeu.
-    assert drain(conn, sp(27, 15)) == 1
+    assert drain(conn, sp(11, 15)) == 1
     reminders = [m for m in outbox(conn) if m["subject"].startswith("Lembrete")]
     assert sorted(m["recipient"] for m in reminders) == [
-        "ana@exemplo.com.br", "jonas@exemplo.com.br", "mia@exemplo.com.br"]
+        "ana@exemplo.com.br", "joao.pedro@exemplo.com.br", "jose@exemplo.com.br"]
 
-    weekly.record_response(conn, tk["Ana"], answer("Campanha no ar."), None, sp(27, 16))
-    weekly.record_response(conn, tk["Jonas"], answer("Conciliação 90%."), "", sp(27, 18, 40))  # atrasado
+    weekly.record_response(conn, tk["Ana"], answer("Campanha no ar."), None, sp(11, 16))
+    weekly.record_response(conn, tk["José"], answer("Conciliação 90%."), "", sp(11, 17, 50))
 
-    # Segunda 08:00: compila na ordem fixa e pede aprovação.
-    assert drain(conn, sp(30, 8)) == 1
+    # Sexta 18:00 é o prazo, mas a carência vai até domingo 23:59: ainda não compila.
+    assert drain(conn, sp(11, 18)) == 0
+    weekly.record_response(conn, tk["João Pedro"], answer("Expedição normalizada."), None, sp(12, 10))  # com atraso
+    assert drain(conn, sp(13, 23, 58)) == 0
+    assert drain(conn, sp(13, 23, 59)) == 1                 # fim da carência: compila
     with pytest.raises(weekly.CycleClosed):
-        weekly.record_response(conn, tk["Mia"], answer("Tarde demais."), None, sp(30, 9))
+        weekly.record_response(conn, tk["João Pedro"], answer("Tarde demais."), None, sp(14, 0, 5))
 
     pend = weekly.pending_approvals(conn, ws)
     assert len(pend) == 1
     c = pend[0]["content"]
-    assert c["kpis"] == {"submitted": 3, "total": 4, "needs_decision": 1, "workstreams": 4, "late": 1, "pending": 1}
-    assert [e["name"] for e in c["entries"]] == ["Priya", "Jonas", "Mia", "Ana"]
-    assert [e["status"] for e in c["entries"]] == ["submitted", "late", "pending", "submitted"]
-    assert c["executive"]["decisions"][0]["raised_by"] == "Priya"
+    assert c["kpis"] == {"submitted": 4, "total": 4, "needs_decision": 1, "workstreams": 4, "late": 1, "pending": 0}
+    assert [e["name"] for e in c["entries"]] == ["Maria", "José", "João Pedro", "Ana"]
+    assert [e["status"] for e in c["entries"]] == ["submitted", "submitted", "late", "submitted"]
+    assert c["executive"]["decisions"][0]["raised_by"] == "Maria"
     assert weekly.board(conn, ws) == []                      # nada publicado antes da aprovação
-    assert conn.execute("select count(*) as n from evidence").fetchone()["n"] == 3
+    assert conn.execute("select count(*) as n from evidence").fetchone()["n"] == 4
 
     # Operador não aprova; tentativa fica auditada.
     with pytest.raises(Forbidden):
-        weekly.decide(conn, ws, pend[0]["id"], "operador@exemplo.com.br", True, sp(30, 8, 10))
+        weekly.decide(conn, ws, pend[0]["id"], "operador@exemplo.com.br", True, sp(14, 7))
     assert conn.execute("select count(*) as n from audit_log where action = 'approval.denied'").fetchone()["n"] == 1
 
-    # Gestora aprova -> painel + aviso aos destinatários.
-    assert weekly.decide(conn, ws, pend[0]["id"], "gestor@exemplo.com.br", True, sp(30, 8, 20)) == "approved"
+    # A gestora (Luiza) aprova segunda 07:00: publicação fica agendada para 08:00 (deliver_at).
+    assert weekly.decide(conn, ws, pend[0]["id"], "gestor@exemplo.com.br", True, sp(14, 7, 10)) == weekly.SCHEDULED
     with pytest.raises(weekly.InvalidState):
-        weekly.decide(conn, ws, pend[0]["id"], "gestor@exemplo.com.br", True, sp(30, 8, 21))
+        weekly.decide(conn, ws, pend[0]["id"], "gestor@exemplo.com.br", True, sp(14, 7, 11))
+    assert weekly.board(conn, ws) == []
+    assert not any(m["recipient"] == "diretoria@exemplo.com.br" for m in outbox(conn))
+    assert [r["run_number"] for r in weekly.scheduled_publications(conn, ws)] == [1]
+
+    # Segunda 08:00: publica e avisa os destinatários.
+    assert drain(conn, sp(14, 7, 59)) == 0
+    assert drain(conn, sp(14, 8)) == 1
     b = weekly.board(conn, ws)
     assert len(b) == 1 and b[0]["run_number"] == 1
     assert any(m["recipient"] == "diretoria@exemplo.com.br" for m in outbox(conn))
     assert conn.execute("select status from workflow_run").fetchone()["status"] == "published"
+    assert weekly.scheduled_publications(conn, ws) == []
 
     # Recompilar a mesma execução é idempotente.
     run_id = conn.execute("select id from workflow_run").fetchone()["id"]
-    assert weekly.compile_cycle(conn, ws, run_id, sp(30, 9)) == b[0]["id"]
+    assert weekly.compile_cycle(conn, ws, run_id, sp(14, 9)) == b[0]["id"]
 
 
-def test_devolver_nao_publica(conn, workspace):
-    worker.tick_schedules(conn, sp(23, 10))
-    drain(conn, sp(27, 8))
-    drain(conn, sp(30, 8))
-    pend = weekly.pending_approvals(conn, workspace)
-    assert weekly.decide(conn, workspace, pend[0]["id"], "gestor@exemplo.com.br", False, sp(30, 9), "Faltou Mia") == "rejected"
-    assert weekly.board(conn, workspace) == []
+def test_aprovar_depois_do_horario_de_entrega_publica_na_hora(conn, sem_carencia):
+    workspace = sem_carencia
+    worker.tick_schedules(conn, sp(7, 10))
+    drain(conn, sp(11, 18))
+    appr = weekly.pending_approvals(conn, workspace)[0]
+    assert weekly.decide(conn, workspace, appr["id"], "gestor@exemplo.com.br", True, sp(14, 9)) == weekly.PUBLISHED
+    assert len(weekly.board(conn, workspace)) == 1
+    assert drain(conn, sp(14, 10)) == 0                     # nenhum job de publicação sobrando
+
+
+def test_devolver_exige_comentario_e_participantes_validos(conn, sem_carencia):
+    workspace = sem_carencia
+    worker.tick_schedules(conn, sp(7, 10))
+    drain(conn, sp(11, 18))
+    appr = weekly.pending_approvals(conn, workspace)[0]
+    with pytest.raises(ValueError):
+        weekly.decide(conn, workspace, appr["id"], "gestor@exemplo.com.br", False, sp(11, 19))
+    with pytest.raises(ValueError):
+        weekly.decide(conn, workspace, appr["id"], "gestor@exemplo.com.br", False, sp(11, 19), "Ajustar",
+                      return_to=["Fulano"])
+    # Nada mudou: a aprovação continua pendente.
+    assert len(weekly.pending_approvals(conn, workspace)) == 1
+
+
+def test_devolver_reabre_para_correcao_e_recompila(conn, sem_carencia):
+    workspace = sem_carencia
+    ws = workspace
+    worker.tick_schedules(conn, sp(7, 10))
+    drain(conn, sp(11, 8))
+    tk = tokens(conn)
+    weekly.record_response(conn, tk["Maria"], answer("Renovação em curso."), None, sp(11, 10))
+    drain(conn, sp(11, 18))
+    appr = weekly.pending_approvals(conn, ws)[0]
+    before = len(outbox(conn))
+
+    # Sábado: devolve para Maria (detalhar) e João Pedro (não respondeu).
+    out = weekly.decide(conn, ws, appr["id"], "gestor@exemplo.com.br", False, sp(12, 9),
+                        "Detalhar a renovação e incluir Operações.", return_to=["Maria", "joão pedro"])
+    assert out == weekly.RETURNED
+    assert weekly.board(conn, ws) == [] and weekly.pending_approvals(conn, ws) == []
+    assert conn.execute("select status from workflow_run").fetchone()["status"] == "collecting"
+    asked = [m for m in outbox(conn)[before:] if m["subject"].startswith("Ajuste pedido")]
+    assert sorted(m["recipient"] for m in asked) == ["joao.pedro@exemplo.com.br", "maria@exemplo.com.br"]
+    rev = weekly.in_revision(conn, ws)
+    assert rev[0]["participants"] == ["João Pedro", "Maria"] and rev[0]["revision_comment"].startswith("Detalhar")
+
+    ctx = weekly.checkin_context(conn, tk["Maria"])
+    assert ctx["in_revision"] and ctx["revision_comment"].startswith("Detalhar")
+    assert not weekly.checkin_context(conn, tk["Ana"])["in_revision"]
+
+    # Só um corrigiu: ainda não recompila (espera o outro ou o prazo de revisão).
+    weekly.record_response(conn, tk["Maria"], answer("Renovação: proposta enviada, resposta até quinta."),
+                           "Termos da renovação", sp(12, 11))
+    assert drain(conn, sp(12, 11, 1)) == 0
+    # Os dois corrigiram: recompila na hora, com nova versão do artefato e nova aprovação.
+    weekly.record_response(conn, tk["João Pedro"], answer("Expedição normalizada."), None, sp(12, 12))
+    assert drain(conn, sp(12, 12, 1)) == 1
+    pend = weekly.pending_approvals(conn, ws)
+    assert len(pend) == 1 and pend[0]["id"] != appr["id"]
+    entries = {e["name"]: e for e in pend[0]["content"]["entries"]}
+    assert entries["Maria"]["status"] == "submitted" and entries["Maria"]["revision"] == "done"
+    assert "resposta até quinta" in entries["Maria"]["text"]
+    assert entries["João Pedro"]["status"] == "late" and entries["João Pedro"]["revision"] == "done"   # 1ª resposta após o prazo
+    assert entries["Ana"]["revision"] is None
+    versions = [r["version"] for r in conn.execute("select version from artifact order by version")]
+    assert versions == [1, 2]
+
+    # O job do prazo da revisão (domingo 09:00) não recompila nada: a rodada já foi compilada.
+    assert drain(conn, sp(13, 9, 1)) == 1
+    assert len(weekly.pending_approvals(conn, ws)) == 1
+    assert conn.execute("select count(*) as n from artifact").fetchone()["n"] == 2
+
+    # Aprovada a versão corrigida, segue o fluxo normal: publica segunda 08:00.
+    assert weekly.decide(conn, ws, pend[0]["id"], "gestor@exemplo.com.br", True, sp(13, 10)) == weekly.SCHEDULED
+    drain(conn, sp(14, 8))
+    b = weekly.board(conn, ws)
+    assert len(b) == 1 and "Renovação: proposta enviada" in b[0]["content"]["markdown"]
+    assert "Corrigido" in b[0]["content"]["markdown"]
+
+
+def test_prazo_da_revisao_recompila_sem_todas_as_correcoes(conn, sem_carencia):
+    workspace = sem_carencia
+    worker.tick_schedules(conn, sp(7, 10))
+    drain(conn, sp(11, 18))
+    appr = weekly.pending_approvals(conn, workspace)[0]
+    weekly.decide(conn, workspace, appr["id"], "gestor@exemplo.com.br", False, sp(12, 9), "Faltou João Pedro",
+                  return_to=["João Pedro"])
+    assert drain(conn, sp(13, 8, 59)) == 0
+    assert drain(conn, sp(13, 9)) == 1                      # 24h depois (revision_hours padrão)
+    joao_pedro = next(e for e in weekly.pending_approvals(conn, workspace)[0]["content"]["entries"] if e["name"] == "João Pedro")
+    assert joao_pedro["status"] == "pending" and joao_pedro["revision"] == "requested"
+
+
+def test_job_de_rodada_antiga_nao_compila_rodada_nova(conn, sem_carencia):
+    workspace = sem_carencia
+    """Devolver de novo antes do prazo da 1ª revisão: o job antigo não pode fechar a 2ª."""
+    ws = workspace
+    worker.tick_schedules(conn, sp(7, 10))
+    drain(conn, sp(11, 8))
+    tk = tokens(conn)
+    drain(conn, sp(11, 18))
+    a1 = weekly.pending_approvals(conn, ws)[0]
+    weekly.decide(conn, ws, a1["id"], "gestor@exemplo.com.br", False, sp(12, 9), "Rodada 1", return_to=["João Pedro"])
+    weekly.record_response(conn, tk["João Pedro"], answer("Corrigido."), None, sp(12, 10))
+    drain(conn, sp(12, 10, 1))                              # recompila cedo (rodada 1)
+    a2 = weekly.pending_approvals(conn, ws)[0]
+    weekly.decide(conn, ws, a2["id"], "gestor@exemplo.com.br", False, sp(12, 11), "Rodada 2", return_to=["Ana"])
+
+    # Prazo da rodada 1 (domingo 09:00) chega com a rodada 2 aberta: não compila.
+    drain(conn, sp(13, 9, 1))
+    assert weekly.pending_approvals(conn, ws) == []
+    assert conn.execute("select status from workflow_run").fetchone()["status"] == "collecting"
+    # Prazo da rodada 2 (domingo 11:00): compila.
+    drain(conn, sp(13, 11, 1))
+    assert len(weekly.pending_approvals(conn, ws)) == 1
 
 
 def test_agendador_espera_proxima_semana_se_prazo_passou(conn, workspace):
-    assert worker.tick_schedules(conn, sp(28, 10)) == 0       # sábado: prazo de sexta já passou
-    assert worker.tick_schedules(conn, sp(30, 10)) == 1       # segunda seguinte abre nova rodada
+    assert worker.tick_schedules(conn, sp(12, 10)) == 0       # sábado: prazo de sexta já passou
+    assert worker.tick_schedules(conn, sp(14, 10)) == 1       # segunda seguinte abre nova rodada
 
 
 def test_aprovador_precisa_estar_na_lista_do_relatorio(conn, workspace):
     from bpi.core.workspaces import add_member
 
     add_member(conn, workspace, "outro-gestor@exemplo.com.br", "Outro Gestor", "gestor")
-    worker.tick_schedules(conn, sp(23, 10))
-    drain(conn, sp(30, 8))
+    worker.tick_schedules(conn, sp(7, 10))
+    drain(conn, sp(14, 8))
     appr = weekly.pending_approvals(conn, workspace)[0]
     with pytest.raises(Forbidden):
-        weekly.decide(conn, workspace, appr["id"], "outro-gestor@exemplo.com.br", True, sp(30, 9))
-    assert weekly.decide(conn, workspace, appr["id"], "gestor@exemplo.com.br", True, sp(30, 9)) == "approved"
+        weekly.decide(conn, workspace, appr["id"], "outro-gestor@exemplo.com.br", True, sp(14, 9))
+    assert weekly.decide(conn, workspace, appr["id"], "gestor@exemplo.com.br", True, sp(14, 9)) == weekly.PUBLISHED
 
 
 def test_token_invalido_e_resposta_vazia(conn, workspace):
-    worker.tick_schedules(conn, sp(23, 10))
+    worker.tick_schedules(conn, sp(7, 10))
     with pytest.raises(weekly.NotFound):
-        weekly.record_response(conn, "nao-existe", ["a", "b", "c"], None, sp(27, 9))
+        weekly.record_response(conn, "nao-existe", ["a", "b", "c"], None, sp(11, 9))
     tk = tokens(conn)
     with pytest.raises(ValueError):
-        weekly.record_response(conn, tk["Mia"], ["", " ", ""], None, sp(27, 9))
+        weekly.record_response(conn, tk["João Pedro"], ["", " ", ""], None, sp(11, 9))
     with pytest.raises(ValueError):
-        weekly.record_response(conn, tk["Mia"], ["só uma"], None, sp(27, 9))
+        weekly.record_response(conn, tk["João Pedro"], ["só uma"], None, sp(11, 9))
     with pytest.raises(ValueError):
-        weekly.record_response(conn, tk["Mia"], ["x" * 3001, "", ""], None, sp(27, 9))
+        weekly.record_response(conn, tk["João Pedro"], ["x" * 3001, "", ""], None, sp(11, 9))
     with pytest.raises(ValueError):
-        weekly.record_response(conn, tk["Mia"], answer("ok"), "a" * 501, sp(27, 9))
+        weekly.record_response(conn, tk["João Pedro"], answer("ok"), "a" * 501, sp(11, 9))
 
 
 def test_ultima_resposta_prevalece(conn, workspace):
-    worker.tick_schedules(conn, sp(23, 10))
+    worker.tick_schedules(conn, sp(7, 10))
     tk = tokens(conn)
-    weekly.record_response(conn, tk["Mia"], answer("Versão 1"), None, sp(27, 9))
-    weekly.record_response(conn, tk["Mia"], answer("Versão 2 corrigida"), None, sp(27, 10))
-    drain(conn, sp(30, 8))
-    mia = next(e for e in weekly.pending_approvals(conn, workspace)[0]["content"]["entries"] if e["name"] == "Mia")
-    assert "Versão 2 corrigida" in mia["text"] and mia["status"] == "submitted"
+    weekly.record_response(conn, tk["João Pedro"], answer("Versão 1"), None, sp(11, 9))
+    weekly.record_response(conn, tk["João Pedro"], answer("Versão 2 corrigida"), None, sp(11, 10))
+    drain(conn, sp(14, 8))
+    joao_pedro = next(e for e in weekly.pending_approvals(conn, workspace)[0]["content"]["entries"] if e["name"] == "João Pedro")
+    assert "Versão 2 corrigida" in joao_pedro["text"] and joao_pedro["status"] == "submitted"
 
 
 def test_llm_roda_fora_da_transacao_e_descarta_texto_desatualizado(conn, workspace, monkeypatch):
@@ -144,9 +273,9 @@ def test_llm_roda_fora_da_transacao_e_descarta_texto_desatualizado(conn, workspa
     from bpi import llm
     from psycopg.pq import TransactionStatus
 
-    worker.tick_schedules(conn, sp(23, 10))
-    drain(conn, sp(27, 8))
-    token = conn.execute("select token from checkin_request where participant_name = 'Priya'").fetchone()["token"]
+    worker.tick_schedules(conn, sp(7, 10))
+    drain(conn, sp(11, 8))
+    token = conn.execute("select token from checkin_request where participant_name = 'Maria'").fetchone()["token"]
     run_id = conn.execute("select id from workflow_run").fetchone()["id"]
     seen = {}
 
@@ -156,11 +285,11 @@ def test_llm_roda_fora_da_transacao_e_descarta_texto_desatualizado(conn, workspa
         def rewrite_summary(self, payload):
             seen["tx"] = conn.info.transaction_status
             # Check-in enviado durante a chamada: não pode bloquear (não há lock aberto).
-            weekly.record_response(conn, token, ["Fechei 2 contratos.", "", ""], None, sp(27, 9))
+            weekly.record_response(conn, token, ["Fechei 2 contratos.", "", ""], None, sp(11, 9))
             return "Texto do modelo, sem números."
 
     monkeypatch.setattr(llm, "provider_from_env", lambda: Provider())
-    weekly.compile_cycle(conn, workspace, run_id, sp(27, 19))
+    weekly.compile_cycle(conn, workspace, run_id, sp(11, 19))
     assert seen["tx"] == TransactionStatus.IDLE
 
     c = weekly.pending_approvals(conn, workspace)[0]["content"]
@@ -172,8 +301,8 @@ def test_llm_roda_fora_da_transacao_e_descarta_texto_desatualizado(conn, workspa
 def test_llm_aplicado_quando_dados_nao_mudam(conn, workspace, monkeypatch):
     from bpi import llm
 
-    worker.tick_schedules(conn, sp(23, 10))
-    drain(conn, sp(27, 8))
+    worker.tick_schedules(conn, sp(7, 10))
+    drain(conn, sp(11, 8))
     run_id = conn.execute("select id from workflow_run").fetchone()["id"]
 
     class Provider:
@@ -183,7 +312,7 @@ def test_llm_aplicado_quando_dados_nao_mudam(conn, workspace, monkeypatch):
             return "Nenhuma das áreas respondeu ainda; não há decisões pendentes."
 
     monkeypatch.setattr(llm, "provider_from_env", lambda: Provider())
-    weekly.compile_cycle(conn, workspace, run_id, sp(27, 19))
+    weekly.compile_cycle(conn, workspace, run_id, sp(11, 19))
     c = weekly.pending_approvals(conn, workspace)[0]["content"]
     assert c["executive"]["generated_by"] == "fake:model"
 
@@ -192,33 +321,33 @@ def test_llm_descartado_quando_resposta_e_corrigida_sem_mudar_kpis(conn, workspa
     """Correção de texto muda o fingerprint dos dados, mesmo com a mesma contagem."""
     from bpi import llm
 
-    worker.tick_schedules(conn, sp(23, 10))
-    drain(conn, sp(27, 8))
-    token = conn.execute("select token from checkin_request where participant_name = 'Priya'").fetchone()["token"]
-    weekly.record_response(conn, token, ["Fechei 1 contrato.", "", ""], None, sp(27, 8))
+    worker.tick_schedules(conn, sp(7, 10))
+    drain(conn, sp(11, 8))
+    token = conn.execute("select token from checkin_request where participant_name = 'Maria'").fetchone()["token"]
+    weekly.record_response(conn, token, ["Fechei 1 contrato.", "", ""], None, sp(11, 8))
     run_id = conn.execute("select id from workflow_run").fetchone()["id"]
 
     class Provider:
         name = "fake:model"
 
         def rewrite_summary(self, payload):
-            weekly.record_response(conn, token, ["Fechei 3 contratos.", "", ""], None, sp(27, 9))
+            weekly.record_response(conn, token, ["Fechei 3 contratos.", "", ""], None, sp(11, 9))
             return "Texto do modelo, sem números."
 
     monkeypatch.setattr(llm, "provider_from_env", lambda: Provider())
-    weekly.compile_cycle(conn, workspace, run_id, sp(27, 19))
+    weekly.compile_cycle(conn, workspace, run_id, sp(11, 19))
     c = weekly.pending_approvals(conn, workspace)[0]["content"]
     assert c["kpis"]["submitted"] == 1
     assert c["executive"]["generated_by"] == "regras"
-    priya = next(e for e in c["entries"] if e["name"] == "Priya")
-    assert "3 contratos" in priya["text"]
+    maria = next(e for e in c["entries"] if e["name"] == "Maria")
+    assert "3 contratos" in maria["text"]
 
 
 def test_run_number_sequencial_entre_semanas(conn, workspace):
     from datetime import date
 
-    a = weekly.start_cycle(conn, workspace, date(2026, 11, 23))
-    b = weekly.start_cycle(conn, workspace, date(2026, 11, 30))
-    assert weekly.start_cycle(conn, workspace, date(2026, 11, 23)) == a   # idempotente
+    a = weekly.start_cycle(conn, workspace, date(2026, 12, 7))
+    b = weekly.start_cycle(conn, workspace, date(2026, 12, 14))
+    assert weekly.start_cycle(conn, workspace, date(2026, 12, 7)) == a   # idempotente
     nums = {r["id"]: r["run_number"] for r in conn.execute("select id, run_number from workflow_run")}
     assert (nums[a], nums[b]) == (1, 2)

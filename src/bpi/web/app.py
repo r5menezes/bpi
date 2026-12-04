@@ -36,7 +36,7 @@ from fastapi.templating import Jinja2Templates
 from bpi.blueprints.weekly_report import service as weekly
 from bpi.core import workspaces
 from bpi.core.workspaces import Forbidden
-from bpi.db import connect
+from bpi.db import connect, workspace_tx
 from bpi.web import auth
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -191,7 +191,8 @@ def login_submit(
     conn: psycopg.Connection = Depends(get_conn),
 ):
     ip = request.client.host if request.client else None
-    if auth.login_blocked(conn, email, ip):
+    user, blocked = auth.attempt_login(conn, email, password, ip)
+    if blocked:
         return templates.TemplateResponse(
             request,
             "login.html",
@@ -199,8 +200,6 @@ def login_submit(
              "error": "Muitas tentativas sem sucesso. Aguarde 15 minutos e tente de novo."},
             status_code=429,
         )
-    user = auth.authenticate(conn, email, password)
-    auth.record_login_attempt(conn, email, ip, user is not None)
     if user is None:
         return templates.TemplateResponse(
             request,
@@ -265,16 +264,25 @@ def dev_login(email: str, next: str = "/"):
 # ----------------------------------------------------------------------------
 # Check-in
 # ----------------------------------------------------------------------------
+def _checkin_vars(ctx: dict, token: str, error: str | None) -> dict:
+    """Prazo exibido: o da revisão, se a pessoa foi chamada a corrigir; senão, o da rodada."""
+    deadline = ctx["revision_deadline_at"] if ctx["in_revision"] else ctx["deadline_at"]
+    in_grace = (not ctx["in_revision"] and ctx["run_status"] == "collecting"
+                and ctx["deadline_at"] <= now_utc() < ctx["close_at"])
+    return {
+        "ctx": ctx, "deadline": _fmt(deadline, ctx["timezone"]),
+        "in_grace": in_grace, "late_until": _fmt(ctx["close_at"], ctx["timezone"]),
+        "closed": ctx["run_status"] != "collecting", "token": token, "error": error,
+    }
+
+
 @app.get("/c/{token}", response_class=HTMLResponse)
 def checkin_form(request: Request, token: str, conn: psycopg.Connection = Depends(get_conn)):
     try:
         ctx = weekly.checkin_context(conn, token)
     except weekly.NotFound:
         raise HTTPException(404, "Link inválido ou expirado.")
-    return templates.TemplateResponse(request, "checkin.html", {
-        "ctx": ctx, "deadline": _fmt(ctx["deadline_at"], ctx["timezone"]),
-        "closed": ctx["run_status"] != "collecting", "token": token, "error": None,
-    })
+    return templates.TemplateResponse(request, "checkin.html", _checkin_vars(ctx, token, None))
 
 
 @app.post("/c/{token}", response_class=HTMLResponse)
@@ -290,10 +298,8 @@ async def checkin_submit(request: Request, token: str, conn: psycopg.Connection 
         raise HTTPException(404, "Link inválido ou expirado.")
     except (weekly.CycleClosed, ValueError) as exc:
         ctx = weekly.checkin_context(conn, token)
-        return templates.TemplateResponse(request, "checkin.html", {
-            "ctx": ctx, "deadline": _fmt(ctx["deadline_at"], ctx["timezone"]),
-            "closed": isinstance(exc, weekly.CycleClosed), "token": token, "error": str(exc),
-        }, status_code=400)
+        return templates.TemplateResponse(request, "checkin.html", _checkin_vars(ctx, token, str(exc)),
+                                          status_code=400)
     return templates.TemplateResponse(request, "thanks.html", {})
 
 
@@ -316,6 +322,12 @@ def board_page(request: Request, workspace_id: uuid.UUID, week: str | None = Non
 # ----------------------------------------------------------------------------
 # Aprovações (login + vínculo com o workspace)
 # ----------------------------------------------------------------------------
+def _workspace_tz(conn: psycopg.Connection, workspace_id: uuid.UUID) -> str:
+    with workspace_tx(conn, workspace_id):
+        row = conn.execute("select timezone from workspace").fetchone()
+    return row["timezone"] if row else "UTC"
+
+
 @app.get("/w/{workspace_id}/approvals", response_class=HTMLResponse)
 def approvals_page(request: Request, workspace_id: uuid.UUID,
                    identity: dict[str, object] = Depends(current_identity),
@@ -323,6 +335,10 @@ def approvals_page(request: Request, workspace_id: uuid.UUID,
     _require_member(conn, workspace_id, str(identity["email"]))
     return templates.TemplateResponse(request, "approvals.html", {
         "items": weekly.pending_approvals(conn, workspace_id),
+        "scheduled": weekly.scheduled_publications(conn, workspace_id),
+        "revisions": weekly.in_revision(conn, workspace_id),
+        "tz": _workspace_tz(conn, workspace_id),
+        "fmt": _fmt,
         "workspace_id": workspace_id,
         "user": identity["email"],
         "csrf": identity.get("csrf") or "",
@@ -332,6 +348,7 @@ def approvals_page(request: Request, workspace_id: uuid.UUID,
 @app.post("/w/{workspace_id}/approvals/{approval_id}")
 def approvals_decide(workspace_id: uuid.UUID, approval_id: uuid.UUID, decision: str = Form(...),
                      comment: str = Form(default=""), csrf: str = Form(default="", alias="_csrf"),
+                     return_to: list[str] = Form(default=[]),
                      identity: dict[str, object] = Depends(current_identity),
                      conn: psycopg.Connection = Depends(get_conn)):
     require_csrf(identity, csrf)
@@ -340,12 +357,16 @@ def approvals_decide(workspace_id: uuid.UUID, approval_id: uuid.UUID, decision: 
     if decision not in ("approve", "reject"):
         raise HTTPException(400, "Decisão inválida.")
     try:
-        weekly.decide(conn, workspace_id, approval_id, user, decision == "approve", now_utc(), comment or None)
+        outcome = weekly.decide(conn, workspace_id, approval_id, user, decision == "approve", now_utc(),
+                                comment or None, return_to=return_to)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     except Forbidden as exc:
         raise HTTPException(403, str(exc))
     except weekly.NotFound as exc:
         raise HTTPException(404, str(exc))
     except weekly.InvalidState as exc:
         raise HTTPException(409, str(exc))
-    target = "board" if decision == "approve" else "approvals"
+    # Publicado agora → painel; agendado ou devolvido → aprovações (mostra o estado).
+    target = "board" if outcome == weekly.PUBLISHED else "approvals"
     return RedirectResponse(f"/w/{workspace_id}/{target}", status_code=303)

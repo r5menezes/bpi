@@ -5,7 +5,7 @@ import json
 import os
 import secrets
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -87,9 +87,10 @@ def start_cycle(
 
         cycle_id = conn.execute(
             "insert into checkin_cycle (workspace_id, run_id, week_start, ask_at, remind_at, deadline_at,"
-            " deliver_at, questions, workstream_order) values (%s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
+            " deliver_at, close_at, questions, workstream_order)"
+            " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
             (workspace_id, run_id, week_start, sched.ask_at, sched.remind_at, sched.deadline_at,
-             sched.deliver_at, J(params.questions), J(params.workstream_order)),
+             sched.deliver_at, sched.close_at, J(params.questions), J(params.workstream_order)),
         ).fetchone()["id"]
 
         for p in params.participants:
@@ -103,7 +104,8 @@ def start_cycle(
 
         queue.enqueue(conn, workspace_id, "weekly.remind", {"run_id": str(run_id)}, sched.remind_at,
                       dedupe_key=f"weekly.remind:{run_id}")
-        queue.enqueue(conn, workspace_id, "weekly.compile", {"run_id": str(run_id)}, sched.deliver_at,
+        # Compila no fim da carência (ou no prazo, sem carência); deliver_at é o horário de publicação.
+        queue.enqueue(conn, workspace_id, "weekly.compile", {"run_id": str(run_id), "round": 0}, sched.close_at,
                       dedupe_key=f"weekly.compile:{run_id}")
         audit.log(conn, workspace_id, "system", "run.started", f"workflow_run:{run_id}",
                   after={"week_start": week_start, "run_number": run_number, "participants": len(params.participants)})
@@ -113,6 +115,15 @@ def start_cycle(
 # ----------------------------------------------------------------------------
 # 2) Pedido e lembrete (jobs)
 # ----------------------------------------------------------------------------
+def outbound_channel(participant_channel: str) -> str:
+    """Canal do outbox para falar com o participante.
+
+    'web' significa "responde pelo link", então o pedido vai por e-mail. Os demais
+    (whatsapp, slack, teams...) vão pelo próprio canal, se houver conector configurado.
+    """
+    return "email" if participant_channel == "web" else participant_channel
+
+
 def _checkin_link(token: str) -> str:
     return f"{base_url()}/c/{token}"
 
@@ -134,7 +145,7 @@ def handle_ask(conn: psycopg.Connection, workspace_id: uuid.UUID, payload: dict[
             f"Sua atualização semanal ({r['workstream']}) até {r['deadline_at'].astimezone(tz):%d/%m às %H:%M}:\n"
             f"{questions}\n\nResponda pelo link (privado, só seu): {_checkin_link(r['token'])}\n"
         )
-        channel = "whatsapp" if r["channel"] == "whatsapp" else "email"
+        channel = outbound_channel(r["channel"])
         queue_message(conn, workspace_id, r["contact"], "Sua atualização semanal", body,
                       channel=channel, related_run=r["run_id"])
         conn.execute("update checkin_request set asked_at = %s where id = %s", (now, r["id"]))
@@ -156,7 +167,7 @@ def handle_remind(conn: psycopg.Connection, workspace_id: uuid.UUID, payload: di
                 f"Olá, {r['participant_name']}! Lembrete: a atualização semanal fecha "
                 f"{r['deadline_at'].astimezone(tz):%d/%m às %H:%M}.\n{_checkin_link(r['token'])}\n"
             )
-            channel = "whatsapp" if r["channel"] == "whatsapp" else "email"
+            channel = outbound_channel(r["channel"])
             queue_message(conn, workspace_id, r["contact"], "Lembrete: atualização semanal", body,
                           channel=channel, related_run=payload["run_id"])
             conn.execute("update checkin_request set reminded_at = %s where id = %s", (now, r["id"]))
@@ -178,14 +189,18 @@ def checkin_context(conn: psycopg.Connection, token: str) -> dict[str, Any]:
     ref = _lookup(conn, token)
     with workspace_tx(conn, ref["workspace_id"]):
         row = conn.execute(
-            "select q.participant_name, q.workstream, c.questions, c.deadline_at, c.week_start,"
-            " run.status as run_status, w.name as workspace_name, w.timezone"
+            "select q.participant_name, q.workstream, c.questions, c.deadline_at, c.close_at, c.week_start,"
+            " run.status as run_status, w.name as workspace_name, w.timezone,"
+            " q.revision_requested_at, c.revision_deadline_at, c.revision_comment"
             " from checkin_request q join checkin_cycle c on c.id = q.cycle_id"
             " join workflow_run run on run.id = c.run_id join workspace w on w.id = q.workspace_id"
             " where q.id = %s",
             (ref["request_id"],),
         ).fetchone()
-        return dict(row)
+        ctx = dict(row)
+        # Quem foi chamado a corrigir vê o comentário do gestor e o novo prazo.
+        ctx["in_revision"] = ctx["revision_requested_at"] is not None and ctx["run_status"] == "collecting"
+        return ctx
 
 
 def record_response(
@@ -200,7 +215,8 @@ def record_response(
     ref = _lookup(conn, token)
     with workspace_tx(conn, ref["workspace_id"]):
         ctx = conn.execute(
-            "select c.questions, run.status from checkin_request q join checkin_cycle c on c.id = q.cycle_id"
+            "select c.id as cycle_id, c.questions, c.revision_round, run.id as run_id, run.status"
+            " from checkin_request q join checkin_cycle c on c.id = q.cycle_id"
             " join workflow_run run on run.id = c.run_id where q.id = %s for update of run",
             (ref["request_id"],),
         ).fetchone()
@@ -234,7 +250,23 @@ def record_response(
         ).fetchone()["id"]
         audit.log(conn, ref["workspace_id"], f"participant:{ref['request_id']}", "checkin.responded",
                   f"checkin_response:{resp_id}", after={"channel": channel, "has_attention": bool(attention)})
+        if ctx["revision_round"] > 0:
+            _compile_early_if_revised(conn, ref["workspace_id"], ctx, now)
         return resp_id
+
+
+def _compile_early_if_revised(conn: psycopg.Connection, workspace_id: Any, ctx: dict[str, Any], now: datetime) -> None:
+    """Na revisão, se todos os devolvidos já corrigiram, recompila sem esperar o prazo."""
+    missing = conn.execute(
+        "select count(*) as n from checkin_request q where q.cycle_id = %s and q.revision_requested_at is not null"
+        " and not exists (select 1 from checkin_response x where x.request_id = q.id"
+        "                  and x.received_at >= q.revision_requested_at)",
+        (ctx["cycle_id"],),
+    ).fetchone()["n"]
+    if missing == 0:
+        queue.enqueue(conn, workspace_id, "weekly.compile",
+                      {"run_id": str(ctx["run_id"]), "round": ctx["revision_round"]}, now,
+                      dedupe_key=f"weekly.compile:{ctx['run_id']}:r{ctx['revision_round']}:ready")
 
 
 # ----------------------------------------------------------------------------
@@ -243,24 +275,35 @@ def record_response(
 def _entries(conn: psycopg.Connection, cycle: dict[str, Any], params: L.WeeklyParams, now: datetime) -> list[L.Entry]:
     """Última resposta de cada participante, já classificada e na ordem fixa (dentro de workspace_tx)."""
     rows = conn.execute(
-        "select q.participant_name, q.workstream, q.channel, resp.id as response_id,"
-        " resp.received_at, resp.text, resp.attention_item, resp.channel as resp_channel"
+        "select q.participant_name, q.workstream, q.channel, q.revision_requested_at,"
+        " resp.id as response_id, resp.received_at, resp.text, resp.attention_item,"
+        " resp.channel as resp_channel,"
+        " (select min(x.received_at) from checkin_response x where x.request_id = q.id) as first_received_at"
         " from checkin_request q left join lateral ("
         "   select * from checkin_response x where x.request_id = q.id"
         "   order by x.received_at desc, x.created_at desc limit 1) resp on true"
         " where q.cycle_id = %s",
         (cycle["id"],),
     ).fetchall()
+
+    def revision(r: dict[str, Any]) -> str | None:
+        asked = r["revision_requested_at"]
+        if asked is None:
+            return None
+        return "done" if r["received_at"] is not None and r["received_at"] >= asked else "requested"
+
     entries = [
         L.Entry(
             name=r["participant_name"],
             workstream=r["workstream"],
             channel=r["resp_channel"] or r["channel"],
-            status=L.classify(r["received_at"], cycle["deadline_at"], now),
+            # Pontualidade pela primeira resposta: corrigir depois de devolvido não vira atraso.
+            status=L.classify(r["first_received_at"], cycle["deadline_at"], now),
             text=r["text"],
             received_at=r["received_at"],
             attention_item=r["attention_item"],
             response_id=str(r["response_id"]) if r["response_id"] else None,
+            revision=revision(r),
         )
         for r in rows
     ]
@@ -295,7 +338,12 @@ def _executive_draft(
         return L.draft_executive_fallback(entries), _entries_fingerprint(entries)
 
 
-def compile_cycle(conn: psycopg.Connection, workspace_id: uuid.UUID, run_id: uuid.UUID | str, now: datetime) -> uuid.UUID:
+def compile_cycle(
+    conn: psycopg.Connection, workspace_id: uuid.UUID, run_id: uuid.UUID | str, now: datetime,
+    *, expected_round: int | None = None,
+) -> uuid.UUID | None:
+    """Compila e pede aprovação. Com `expected_round`, só age se a rodada de revisão
+    ainda for a mesma do job (um job de prazo antigo não compila uma rodada nova)."""
     # Fase 1 + LLM fora de qualquer transação: a chamada (até BPI_LLM_TIMEOUT) não segura
     # lock no workflow_run nem bloqueia quem está enviando o check-in.
     draft, draft_fingerprint = _executive_draft(conn, workspace_id, run_id, now)
@@ -319,6 +367,8 @@ def compile_cycle(conn: psycopg.Connection, workspace_id: uuid.UUID, run_id: uui
 
         params = L.WeeklyParams.model_validate(run["params"])
         cycle = conn.execute("select * from checkin_cycle where run_id = %s", (run_id,)).fetchone()
+        if expected_round is not None and cycle["revision_round"] != expected_round:
+            return None  # job de uma rodada já superada
         entries = _entries(conn, cycle, params, now)
         executive = L.draft_executive_fallback(entries) if params.executive_version else None
         # O texto do LLM só vale se os dados não mudaram desde a fase 1 (ex.: resposta
@@ -338,9 +388,11 @@ def compile_cycle(conn: psycopg.Connection, workspace_id: uuid.UUID, run_id: uui
             "executive": executive,
         }
         art_id = conn.execute(
-            "insert into artifact (workspace_id, run_id, kind, content) values (%s, %s, 'team_report', %s)"
+            "insert into artifact (workspace_id, run_id, kind, version, content)"
+            " select %s, %s, 'team_report', coalesce(max(version), 0) + 1, %s"
+            "   from artifact where run_id = %s and kind = 'team_report'"
             " returning id",
-            (workspace_id, run_id, J(content)),
+            (workspace_id, run_id, J(content), run_id),
         ).fetchone()["id"]
 
         # Evidência: cada resposta usada no relatório fica com hash e trecho.
@@ -370,13 +422,20 @@ def compile_cycle(conn: psycopg.Connection, workspace_id: uuid.UUID, run_id: uui
                 related_run=run_id,
             )
         audit.log(conn, workspace_id, "system", "run.compiled", f"workflow_run:{run_id}",
-                  after={"artifact_id": art_id, "approval_id": approval_id, "kpis": k})
+                  after={"artifact_id": art_id, "approval_id": approval_id, "kpis": k,
+                         "revision_round": cycle["revision_round"]})
         return art_id
 
 
 # ----------------------------------------------------------------------------
-# 5) Aprovar → publicar no painel (nada sai antes disso)
+# 5) Aprovar → publicar no painel no horário de entrega (nada sai antes disso)
+#    Devolver → a rodada reabre para quem precisa corrigir e o fluxo recomeça
 # ----------------------------------------------------------------------------
+PUBLISHED = "published"   # aprovado depois do horário de entrega: publicado na hora
+SCHEDULED = "scheduled"   # aprovado antes: publicação agendada para deliver_at
+RETURNED = "returned"     # devolvido para correção
+
+
 def decide(
     conn: psycopg.Connection,
     workspace_id: uuid.UUID,
@@ -385,9 +444,16 @@ def decide(
     approve: bool,
     now: datetime,
     comment: str | None = None,
+    *,
+    return_to: list[str] | None = None,
 ) -> str:
+    """Decide uma aprovação. Devolve PUBLISHED, SCHEDULED ou RETURNED.
+
+    Ao devolver, `comment` é obrigatório (vai para quem corrige) e `return_to` lista
+    os participantes que devem corrigir; vazio = todos.
+    """
     try:
-        return _decide(conn, workspace_id, approval_id, actor_email, approve, now, comment)
+        return _decide(conn, workspace_id, approval_id, actor_email, approve, now, comment, return_to or [])
     except Forbidden:
         # A transação da decisão foi desfeita; a tentativa negada é auditada em transação própria.
         with workspace_tx(conn, workspace_id):
@@ -403,7 +469,9 @@ def _decide(
     approve: bool,
     now: datetime,
     comment: str | None,
+    return_to: list[str],
 ) -> str:
+    comment = (comment or "").strip() or None
     with workspace_tx(conn, workspace_id):
         appr = conn.execute(
             "select a.*, c.approval_policy, c.params from approval_request a"
@@ -423,6 +491,10 @@ def _decide(
             raise Forbidden("Você não está na lista de aprovadores deste relatório.")
         if appr["status"] != "pending":
             raise InvalidState(f"Aprovação já decidida ({appr['status']}).")
+        if not approve and not comment:
+            raise ValueError("Para devolver, escreva o que precisa ser corrigido.")
+        if comment and len(comment) > 500:
+            raise ValueError("O comentário pode ter no máximo 500 caracteres.")
 
         user_id, _ = member
         decision = "approved" if approve else "rejected"
@@ -431,23 +503,101 @@ def _decide(
             (decision, user_id, now, comment, approval_id),
         )
         audit.log(conn, workspace_id, actor_email, f"approval.{decision}", f"approval_request:{approval_id}",
-                  after={"comment": comment})
+                  after={"comment": comment, "return_to": return_to or None})
 
         run_id = appr["run_id"]
+        cycle = conn.execute("select * from checkin_cycle where run_id = %s for update", (run_id,)).fetchone()
         if not approve:
-            conn.execute("update workflow_run set status = 'rejected', finished_at = %s where id = %s", (now, run_id))
-            return decision
+            return _return_for_revision(conn, workspace_id, run_id, cycle, params, comment, return_to, now, actor_email)
 
-        art_id = appr["payload"]["artifact_id"]
         conn.execute("update workflow_run set status = 'approved' where id = %s", (run_id,))
-        conn.execute("update artifact set published = true, published_at = %s where id = %s", (now, art_id))
-        conn.execute("update workflow_run set status = 'published', finished_at = %s where id = %s", (now, run_id))
-        link = f"{base_url()}/w/{workspace_id}/board"
-        for email in params.recipients:
-            queue_message(conn, workspace_id, email, "Relatório semanal da equipe",
-                          f"O relatório desta semana foi aprovado e está no painel: {link}\n", related_run=run_id)
-        audit.log(conn, workspace_id, actor_email, "artifact.published", f"artifact:{art_id}", after={"link": link})
-        return decision
+        art_id = appr["payload"]["artifact_id"]
+        if now >= cycle["deliver_at"]:
+            _publish(conn, workspace_id, run_id, art_id, params, now, actor_email)
+            return PUBLISHED
+        queue.enqueue(conn, workspace_id, "weekly.publish", {"run_id": str(run_id), "artifact_id": art_id},
+                      cycle["deliver_at"], dedupe_key=f"weekly.publish:{approval_id}")
+        audit.log(conn, workspace_id, actor_email, "artifact.scheduled", f"artifact:{art_id}",
+                  after={"publish_at": cycle["deliver_at"]})
+        return SCHEDULED
+
+
+def _publish(
+    conn: psycopg.Connection, workspace_id: Any, run_id: Any, art_id: str,
+    params: L.WeeklyParams, now: datetime, actor: str,
+) -> None:
+    content = conn.execute(
+        "update artifact set published = true, published_at = %s where id = %s returning content", (now, art_id)
+    ).fetchone()["content"]
+    conn.execute("update workflow_run set status = 'published', finished_at = %s where id = %s", (now, run_id))
+    link = f"{base_url()}/w/{workspace_id}/board"
+    subject, body = L.render_publication(content, link)
+    for email in params.recipients:
+        queue_message(conn, workspace_id, email, subject, body, related_run=run_id)
+    audit.log(conn, workspace_id, actor, "artifact.published", f"artifact:{art_id}", after={"link": link})
+
+
+def handle_publish(conn: psycopg.Connection, workspace_id: uuid.UUID, payload: dict[str, Any], now: datetime) -> None:
+    """Job agendado para deliver_at: publica a versão aprovada (idempotente)."""
+    with workspace_tx(conn, workspace_id):
+        run = conn.execute(
+            "select r.status, c.params from workflow_run r join blueprint_config c on c.id = r.blueprint_config_id"
+            " where r.id = %s for update of r",
+            (payload["run_id"],),
+        ).fetchone()
+        if run is None or run["status"] != "approved":
+            return  # já publicado (ou estado mudou): nada a fazer
+        params = L.WeeklyParams.model_validate(run["params"])
+        _publish(conn, workspace_id, payload["run_id"], payload["artifact_id"], params, now, "system")
+
+
+def _return_for_revision(
+    conn: psycopg.Connection, workspace_id: Any, run_id: Any, cycle: dict[str, Any],
+    params: L.WeeklyParams, comment: str, return_to: list[str], now: datetime, actor: str,
+) -> str:
+    """Reabre a rodada: quem foi escolhido recebe o comentário e corrige pelo mesmo link."""
+    requests = conn.execute(
+        "select id, participant_name, contact, channel, token from checkin_request where cycle_id = %s",
+        (cycle["id"],),
+    ).fetchall()
+    wanted = {n.strip().lower() for n in return_to if n.strip()}
+    chosen = [r for r in requests if not wanted or r["participant_name"].strip().lower() in wanted]
+    unknown = wanted - {r["participant_name"].strip().lower() for r in requests}
+    if unknown or not chosen:
+        raise ValueError("Escolha participantes desta rodada para corrigir.")
+
+    round_no = cycle["revision_round"] + 1
+    revision_deadline = now + timedelta(hours=params.revision_hours)
+    conn.execute(
+        "update checkin_cycle set revision_round = %s, revision_deadline_at = %s, revision_comment = %s"
+        " where id = %s",
+        (round_no, revision_deadline, comment, cycle["id"]),
+    )
+    # Só a rodada atual de devolução vale: marca quem deve corrigir agora.
+    conn.execute("update checkin_request set revision_requested_at = null where cycle_id = %s", (cycle["id"],))
+    conn.execute(
+        "update checkin_request set revision_requested_at = %s where id = any(%s)",
+        (now, [r["id"] for r in chosen]),
+    )
+    conn.execute("update workflow_run set status = 'collecting' where id = %s", (run_id,))
+
+    tz = ZoneInfo(_tz(conn))
+    for r in chosen:
+        body = (
+            f"Olá, {r['participant_name']}! O gestor pediu um ajuste na sua atualização semanal:\n\n"
+            f"\u201c{comment}\u201d\n\n"
+            f"Corrija pelo mesmo link até {revision_deadline.astimezone(tz):%d/%m às %H:%M}: "
+            f"{_checkin_link(r['token'])}\n"
+        )
+        channel = outbound_channel(r["channel"])
+        queue_message(conn, workspace_id, r["contact"], "Ajuste pedido: atualização semanal", body,
+                      channel=channel, related_run=run_id)
+    queue.enqueue(conn, workspace_id, "weekly.compile", {"run_id": str(run_id), "round": round_no}, revision_deadline,
+                  dedupe_key=f"weekly.compile:{run_id}:r{round_no}")
+    audit.log(conn, workspace_id, actor, "run.returned", f"workflow_run:{run_id}",
+              after={"round": round_no, "participants": [r["participant_name"] for r in chosen],
+                     "revision_deadline": revision_deadline})
+    return RETURNED
 
 
 # ----------------------------------------------------------------------------
@@ -472,6 +622,29 @@ def pending_approvals(conn: psycopg.Connection, workspace_id: uuid.UUID) -> list
         ).fetchall()
 
 
+def scheduled_publications(conn: psycopg.Connection, workspace_id: uuid.UUID) -> list[dict[str, Any]]:
+    """Semanas aprovadas que aguardam o horário de entrega para ir ao painel."""
+    with workspace_tx(conn, workspace_id):
+        return conn.execute(
+            "select r.id, r.run_number, r.period_start, c.deliver_at from workflow_run r"
+            " join checkin_cycle c on c.run_id = r.id where r.status = 'approved' order by c.deliver_at"
+        ).fetchall()
+
+
+def in_revision(conn: psycopg.Connection, workspace_id: uuid.UUID) -> list[dict[str, Any]]:
+    """Rodadas devolvidas, aguardando correção."""
+    with workspace_tx(conn, workspace_id):
+        return conn.execute(
+            "select r.run_number, r.period_start, c.revision_deadline_at, c.revision_comment,"
+            " array_agg(q.participant_name order by q.participant_name)"
+            "   filter (where q.revision_requested_at is not null) as participants"
+            " from workflow_run r join checkin_cycle c on c.run_id = r.id"
+            " join checkin_request q on q.cycle_id = c.id"
+            " where r.status = 'collecting' and c.revision_round > 0"
+            " group by r.id, c.id order by c.revision_deadline_at"
+        ).fetchall()
+
+
 def submission_trend(conn: psycopg.Connection, workspace_id: uuid.UUID, weeks: int = 8) -> list[dict[str, Any]]:
     """Envios no prazo por semana (para o gráfico do painel), a partir dos relatórios publicados."""
     rows = board(conn, workspace_id)[:weeks]
@@ -482,5 +655,7 @@ def submission_trend(conn: psycopg.Connection, workspace_id: uuid.UUID, weeks: i
 JOB_HANDLERS = {
     "weekly.ask": handle_ask,
     "weekly.remind": handle_remind,
-    "weekly.compile": lambda conn, ws, payload, now: compile_cycle(conn, ws, payload["run_id"], now),
+    "weekly.compile": lambda conn, ws, payload, now: compile_cycle(
+        conn, ws, payload["run_id"], now, expected_round=payload.get("round")),
+    "weekly.publish": handle_publish,
 }

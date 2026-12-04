@@ -14,11 +14,15 @@ calcula (em código) e redige; nada sai para ninguém antes da aprovação do ge
 | Fila de jobs no Postgres (`SKIP LOCKED`, retry exponencial, DLQ, recuperação de travados) | ✅ testado |
 | Aprovação obrigatória, auditoria imutável (privilégio + gatilho), evidência com hash, outbox | ✅ testado |
 | Blueprint 3.1 Relatório semanal: pedido → lembrete → resposta pelo link → compilação em ordem fixa → aprovação → painel com histórico | ✅ testado |
-| Login local (e-mail + senha argon2, sessão HttpOnly, CSRF), limite de tentativas por e-mail/IP (15 min; sucesso zera os dois contadores) e checagem de vínculo com o workspace | ✅ |
+| Prazo (`deadline_at`) + carência para respostas atrasadas (padrão: até domingo 23:59, `late_until_*`); compila no fim da carência; aprovação antes de `deliver_at` agenda a publicação, depois publica na hora | ✅ testado |
+| Devolver para correção: comentário obrigatório, escolha de quem corrige, reabertura com prazo (`revision_hours`, padrão 24h), recompilação ao corrigirem todos ou no prazo, nova versão do artefato | ✅ testado |
+| Login local (e-mail + senha argon2, sessão HttpOnly, CSRF), limite de tentativas por e-mail/IP (15 min, contagem atômica; sucesso zera o e-mail, não o IP) e checagem de vínculo com o workspace | ✅ |
 | Painel e aprovações exigem login + vínculo; navegação sem sessão volta ao login com `next` | ✅ testado |
 | Papéis de banco separados: `bpi_app` (RLS) e `bpi_worker` (BYPASSRLS, só fila) | ✅ |
 | Versão executiva | ⚙️ regras por padrão; Ollama opcional (mesmo schema), chamado fora de transação |
-| Envio real de e-mail (outbox → provedor) | ⏳ S2 |
+| Despachante do outbox com conectores por canal (`BPI_CHANNELS`); e-mail via SMTP (Mailpit em dev); retry com backoff, expiração, entrega pelo menos uma vez | ✅ testado |
+| E-mail de publicação leva o painel (resumo executivo, decisões, lacunas, relatório da equipe) | ✅ testado |
+| Conectores de chat (WhatsApp, Slack, Teams...) | ⏳ interface pronta; falta implementar cada conector |
 | 3.5 Campanha · 3.3 Contratos e pagamentos · 3.4 Coleções · 3.2 Book da diretoria · Grant Radar | ⏳ roadmap |
 
 ## Rodar localmente
@@ -31,7 +35,7 @@ cp .env.example .env && export $(grep -v '^#' .env | xargs)
 python -m bpi.migrate
 python scripts/seed_demo.py               # workspace demo + senha do gestor
 uvicorn bpi.web.app:app --reload          # http://localhost:8000/login
-python -m bpi.worker                      # outro terminal: agendador + jobs
+python -m bpi.worker                      # outro terminal: agendador + jobs + despacho do outbox
 ```
 
 O seed imprime o workspace e a senha (`BPI_DEMO_PASSWORD`, padrão `demo1234`). Para criar
@@ -67,6 +71,31 @@ Aponte `BPI_WORKER_DATABASE_URL` para esse login. A aplicação web pode usar o 
 tabelas em desenvolvimento; em produção, um login membro de `bpi_app` (o `SET LOCAL ROLE`
 garante o RLS de qualquer forma). Migrações, seed e scripts administrativos usam o dono.
 
+## Canais de saída (e-mail, chat e outras ferramentas)
+
+Tudo que sai passa pelo `outbox_message` com um **canal** (`email`, `whatsapp`, `slack`, `teams`...).
+O despachante (no worker) entrega cada canal pelo **conector** configurado:
+
+```bash
+export BPI_CHANNELS="email=smtp"           # canal=conector, separados por vírgula
+```
+
+- Conectores prontos: `smtp` (e-mail) e `console` (só log, para desenvolvimento).
+- Canal sem conector não é enviado; a mensagem espera e expira em `BPI_OUTBOX_MAX_AGE_HOURS` (72h).
+- Canal novo: implemente `send(OutboundMessage) -> id | None` (veja `src/bpi/channels/`) e registre
+  com `register_connector("nome", fábrica)`. Levante `PermanentError` para falhas definitivas.
+- O participante com canal `web` recebe o pedido por e-mail; os demais, pelo próprio canal.
+
+Desenvolvimento com [Mailpit](https://mailpit.axllent.org/) (nada sai para a internet):
+
+```bash
+mailpit --smtp 127.0.0.1:1025 --listen 127.0.0.1:8025   # caixa de entrada em http://127.0.0.1:8025
+export BPI_CHANNELS="email=smtp" BPI_SMTP_HOST=127.0.0.1 BPI_SMTP_PORT=1025 BPI_SMTP_TLS=none
+```
+
+Produção: qualquer provedor SMTP transacional (Amazon SES, Postmark, Brevo) com `BPI_SMTP_TLS=starttls`
+ou `ssl` e domínio com SPF/DKIM/DMARC. Teste de integração: `BPI_MAILPIT_TEST=1 pytest`.
+
 ## LLM opcional (Ollama)
 
 ```bash
@@ -94,7 +123,9 @@ src/bpi/core/               auditoria, outbox, fila, workspaces/papéis
 src/bpi/blueprints/<bp>/    logic.py (regras puras) + service.py (orquestração com banco)
 src/bpi/web/                FastAPI + Jinja + auth local (PT-BR, tema claro/escuro)
 src/bpi/llm.py              adapter Ollama com fallback e guarda de números
-src/bpi/worker.py           agendador semanal + executor de jobs
+src/bpi/worker.py           agendador semanal + executor de jobs + despachante
+src/bpi/channels/           conectores de saída por canal (smtp, console; chat a seguir)
+src/bpi/core/dispatcher.py  despacho do outbox (lote, retry, expiração)
 ```
 
 ## Princípios de implementação

@@ -117,14 +117,8 @@ def _valid_ip(ip: str | None) -> str | None:
     return ip
 
 
-def login_blocked(conn: psycopg.Connection, email: str, ip: str | None) -> bool:
-    """True se o e-mail ou o IP excederam as falhas na janela.
-
-    Um login bem-sucedido zera as falhas anteriores do e-mail e do IP. A resposta
-    é a mesma exista ou não a conta, para não revelar quais e-mails existem.
-    """
-    email = email.strip().lower()
-    since = datetime.now(timezone.utc) - LOGIN_WINDOW
+def _email_failures(conn: psycopg.Connection, email: str, since: datetime) -> int:
+    """Falhas do e-mail na janela, desconsiderando as anteriores ao último sucesso."""
     row = conn.execute(
         """
         select count(*) as n from login_attempt
@@ -134,24 +128,87 @@ def login_blocked(conn: psycopg.Connection, email: str, ip: str | None) -> bool:
         """,
         {"email": email, "since": since},
     ).fetchone()
-    if row["n"] >= MAX_FAILS_PER_EMAIL:
+    return row["n"]
+
+
+def _ip_failures(conn: psycopg.Connection, ip: str, since: datetime) -> int:
+    """Falhas do IP na janela. Um sucesso de qualquer conta não apaga este histórico.
+
+    O limite por IP é a defesa contra password spraying (a mesma senha testada em
+    muitos e-mails); zerá-lo com um login válido permitiria intercalar tentativas
+    e nunca ser bloqueado.
+    """
+    row = conn.execute(
+        "select count(*) as n from login_attempt"
+        " where ip = %s and not success and at > %s",
+        (ip, since),
+    ).fetchone()
+    return row["n"]
+
+
+def login_blocked(conn: psycopg.Connection, email: str, ip: str | None) -> bool:
+    """True se o e-mail ou o IP já excederam as falhas na janela."""
+    email = email.strip().lower()
+    since = datetime.now(timezone.utc) - LOGIN_WINDOW
+    if _email_failures(conn, email, since) >= MAX_FAILS_PER_EMAIL:
         return True
     ip = _valid_ip(ip)
     if ip is None:
         return False
-    row = conn.execute(
-        """
-        select count(*) as n from login_attempt
-         where ip = %(ip)s and not success and at > %(since)s
-           and at > coalesce((select max(at) from login_attempt
-                               where ip = %(ip)s and success), '-infinity')
-        """,
-        {"ip": ip, "since": since},
-    ).fetchone()
-    return row["n"] >= MAX_FAILS_PER_IP
+    return _ip_failures(conn, ip, since) >= MAX_FAILS_PER_IP
+
+
+def _too_many_failures(conn: psycopg.Connection, email: str, ip: str | None, since: datetime) -> bool:
+    """Como login_blocked, mas a tentativa atual já está registrada (por isso `>`)."""
+    if _email_failures(conn, email, since) > MAX_FAILS_PER_EMAIL:
+        return True
+    if ip is None:
+        return False
+    return _ip_failures(conn, ip, since) > MAX_FAILS_PER_IP
+
+
+def attempt_login(
+    conn: psycopg.Connection, email: str, password: str, ip: str | None = None
+) -> tuple[dict[str, Any] | None, bool]:
+    """Verifica a senha e registra a tentativa de forma atômica.
+
+    A tentativa entra como falha **antes** da verificação; se a senha conferir, a
+    mesma linha vira sucesso. O bloqueio é decidido com a contagem já incluindo a
+    tentativa atual, então requisições simultâneas não passam todas pela janela.
+    Um advisory lock por e-mail (e por IP) serializa apenas as tentativas da mesma
+    conta/IP; a verificação argon2 pode ficar dentro dele sem afetar outras contas.
+
+    Se a tentativa já chega bloqueada, a linha inserida é removida antes do commit:
+    insistir durante o bloqueio não prolonga a janela nem consome o limite do IP
+    (o que derrubaria todos atrás do mesmo NAT).
+
+    Devolve `(usuário_ou_None, bloqueado)`. A resposta é a mesma exista ou não a
+    conta, para não revelar quais e-mails estão cadastrados.
+    """
+    email = email.strip().lower()
+    ip = _valid_ip(ip)
+    since = datetime.now(timezone.utc) - LOGIN_WINDOW
+    with conn.transaction():
+        conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"login:email:{email}",))
+        if ip is not None:
+            conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (f"login:ip:{ip}",))
+        attempt_id = conn.execute(
+            "insert into login_attempt (email, ip, success) values (%s, %s, false) returning id",
+            (email, ip),
+        ).fetchone()["id"]
+        if _too_many_failures(conn, email, ip, since):
+            # Tentativa recusada sem verificar senha: não conta como falha, senão quem
+            # insiste durante o bloqueio o prolonga e infla o contador do IP (NAT).
+            conn.execute("delete from login_attempt where id = %s", (attempt_id,))
+            return None, True
+        user = authenticate(conn, email, password)
+        if user is not None:
+            conn.execute("update login_attempt set success = true where id = %s", (attempt_id,))
+        return user, False
 
 
 def record_login_attempt(conn: psycopg.Connection, email: str, ip: str | None, success: bool) -> None:
+    """Registra uma tentativa já decidida (usado por testes e rotinas administrativas)."""
     conn.execute(
         "insert into login_attempt (email, ip, success) values (%s, %s, %s)",
         (email.strip().lower(), _valid_ip(ip), success),

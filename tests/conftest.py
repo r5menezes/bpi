@@ -14,12 +14,12 @@ from bpi.db import connect
 from bpi.migrate import migrate
 
 SP = ZoneInfo("America/Sao_Paulo")
-WEEK = date(2026, 11, 23)  # segunda-feira
+WEEK = date(2026, 12, 7)  # segunda-feira
 
 
 def sp(day: int, hour: int, minute: int = 0) -> datetime:
-    """Data/hora em São Paulo na semana de teste (novembro/2026)."""
-    return datetime(2026, 11, day, hour, minute, tzinfo=SP)
+    """Data/hora em São Paulo na semana de teste (dezembro/2026)."""
+    return datetime(2026, 12, day, hour, minute, tzinfo=SP)
 
 
 @pytest.fixture
@@ -45,9 +45,9 @@ def conn():
 def weekly_params(**overrides) -> dict:
     params = {
         "participants": [
-            {"name": "Priya", "contact": "priya@exemplo.com.br", "channel": "web", "workstream": "Comercial"},
-            {"name": "Jonas", "contact": "jonas@exemplo.com.br", "channel": "email", "workstream": "Financeiro"},
-            {"name": "Mia", "contact": "mia@exemplo.com.br", "channel": "web", "workstream": "Operações"},
+            {"name": "Maria", "contact": "maria@exemplo.com.br", "channel": "web", "workstream": "Comercial"},
+            {"name": "José", "contact": "jose@exemplo.com.br", "channel": "email", "workstream": "Financeiro"},
+            {"name": "João Pedro", "contact": "joao.pedro@exemplo.com.br", "channel": "web", "workstream": "Operações"},
             {"name": "Ana", "contact": "ana@exemplo.com.br", "channel": "email", "workstream": "Marketing"},
         ],
         "recipients": ["diretoria@exemplo.com.br"],
@@ -61,7 +61,7 @@ def weekly_params(**overrides) -> dict:
 @pytest.fixture
 def workspace(conn):
     ws = create_workspace(conn, "Empresa Demo")
-    add_member(conn, ws, "gestor@exemplo.com.br", "Gestora", "gestor")
-    add_member(conn, ws, "operador@exemplo.com.br", "Operador", "operador")
+    add_member(conn, ws, "gestor@exemplo.com.br", "Luiza", "gestor")
+    add_member(conn, ws, "operador@exemplo.com.br", "Carlos", "operador")
     save_config(conn, ws, L.BLUEPRINT_ID, weekly_params())
     return ws

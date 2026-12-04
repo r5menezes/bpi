@@ -45,13 +45,22 @@ class WeeklyParams(BaseModel):
     ask_time: time = time(8, 0)
     deadline_time: time = time(18, 0)
     remind_hours_before: int = Field(default=3, ge=0, le=24)     # o que fazer com quem não enviou
+    # Carência: depois do prazo ainda aceita respostas (marcadas "com atraso") até este
+    # dia/hora da mesma semana; a compilação roda no fim da carência. None = sem carência.
+    late_until_weekday: int | None = Field(default=6, ge=0, le=6)  # 6 = domingo
+    late_until_time: time = time(23, 59)
     deliver_weekday: int = Field(default=0, ge=0, le=6)          # 0 = segunda da semana seguinte
     deliver_time: time = time(8, 0)                              # em que manhã/hora chega
+    revision_hours: int = Field(default=24, ge=1, le=168)        # prazo para corrigir após "Devolver"
 
     @model_validator(mode="after")
     def _validate(self) -> "WeeklyParams":
         if self.deadline_time <= self.ask_time:
             raise ValueError("O prazo de resposta deve ser depois do horário do pedido.")
+        if self.late_until_weekday is not None and (
+            (self.late_until_weekday, self.late_until_time) <= (self.ask_weekday, self.deadline_time)
+        ):
+            raise ValueError("A carência deve terminar depois do prazo de resposta, na mesma semana.")
         names = [p.name.strip().lower() for p in self.participants]
         if len(set(names)) != len(names):
             raise ValueError("Há participantes com o mesmo nome.")
@@ -67,6 +76,7 @@ class Schedule:
     remind_at: datetime
     deadline_at: datetime
     deliver_at: datetime
+    close_at: datetime        # fim da carência (= deadline_at sem carência); quando compila
 
 
 def week_start_of(d: date) -> date:
@@ -83,7 +93,10 @@ def build_schedule(week_start: date, tz_name: str, p: WeeklyParams) -> Schedule:
     deadline_at = datetime.combine(ask_day, p.deadline_time, tz)
     remind_at = max(ask_at, deadline_at - timedelta(hours=p.remind_hours_before))
     deliver_at = datetime.combine(week_start + timedelta(days=7 + p.deliver_weekday), p.deliver_time, tz)
-    return Schedule(ask_at, remind_at, deadline_at, deliver_at)
+    close_at = deadline_at
+    if p.late_until_weekday is not None:
+        close_at = datetime.combine(week_start + timedelta(days=p.late_until_weekday), p.late_until_time, tz)
+    return Schedule(ask_at, remind_at, deadline_at, deliver_at, close_at)
 
 
 # ----------------------------------------------------------------------------
@@ -96,6 +109,8 @@ class SubmissionStatus(StrEnum):
     PENDING = "pending"        # prazo venceu sem resposta
 
 
+REVISION_LABEL = {"requested": "Correção pedida", "done": "Corrigido"}
+
 STATUS_LABEL = {
     SubmissionStatus.ASKED: "Pedido",
     SubmissionStatus.SUBMITTED: "Entregue",
@@ -105,7 +120,11 @@ STATUS_LABEL = {
 
 
 def classify(received_at: datetime | None, deadline_at: datetime, now: datetime) -> SubmissionStatus:
-    """Nunca estima conteúdo ausente: sem resposta vira 'Pedido' ou 'Pendente'."""
+    """Nunca estima conteúdo ausente: sem resposta vira 'Pedido' ou 'Pendente'.
+
+    `received_at` é a PRIMEIRA resposta da pessoa: corrigir depois de uma devolução
+    não transforma uma entrega no prazo em atrasada.
+    """
     if received_at is None:
         return SubmissionStatus.PENDING if now >= deadline_at else SubmissionStatus.ASKED
     return SubmissionStatus.SUBMITTED if received_at <= deadline_at else SubmissionStatus.LATE
@@ -121,6 +140,7 @@ class Entry:
     received_at: datetime | None = None
     attention_item: str | None = None
     response_id: str | None = None
+    revision: Literal["requested", "done"] | None = None   # correção pedida pelo gestor / já feita
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,6 +153,8 @@ class Entry:
             "received_at": self.received_at.isoformat() if self.received_at else None,
             "attention_item": self.attention_item,
             "response_id": self.response_id,
+            "revision": self.revision,
+            "revision_label": REVISION_LABEL.get(self.revision),
         }
 
 
@@ -180,7 +202,8 @@ def render_markdown(
             if e.received_at else e.channel
         )
         body = e.text if e.text else "Sem resposta ao pedido."
-        out += [f"**{e.name}** `[{STATUS_LABEL[e.status]}]` _({origin})_", "> " + body.replace("\n", "\n> ")]
+        label = STATUS_LABEL[e.status] + (f" · {REVISION_LABEL[e.revision]}" if e.revision else "")
+        out += [f"**{e.name}** `[{label}]` _({origin})_", "> " + body.replace("\n", "\n> ")]
     return "\n".join(out)
 
 
@@ -200,6 +223,32 @@ def draft_executive_fallback(entries: list[Entry]) -> dict[str, Any]:
         f"{k['needs_decision']} item(ns) aguardam decisão."
     )
     return {"summary": summary, "decisions": decisions, "coverage_gaps": gaps, "kpis": k, "generated_by": "regras"}
+
+
+def render_publication(content: dict[str, Any], link: str) -> tuple[str, str]:
+    """E-mail (texto) da semana aprovada: o próprio painel, para quem lê fora do sistema.
+
+    Só usa o conteúdo já aprovado (artefato publicado); nada é recalculado aqui.
+    """
+    k = content["kpis"]
+    week = date.fromisoformat(content["week_start"])
+    subject = f"Relatório semanal — semana de {week:%d/%m} · {k['submitted']} de {k['total']} enviados"
+    parts = [
+        f"Relatório semanal — semana de {week:%d/%m/%Y} (execução #{content['run_number']}), aprovado.",
+        "",
+    ]
+    ex = content.get("executive")
+    if ex:
+        parts += ["RESUMO EXECUTIVO", ex["summary"], ""]
+        if ex.get("decisions"):
+            parts += ["PRECISAM DE DECISÃO"]
+            parts += [f"- {d['item']} — levantado por {d['raised_by']} ({d['workstream']})" for d in ex["decisions"]]
+            parts += [""]
+        if ex.get("coverage_gaps"):
+            gaps = ", ".join(f"{g['name']} ({g['status']})" for g in ex["coverage_gaps"])
+            parts += [f"Sem resposta ou fora do prazo: {gaps}", ""]
+    parts += ["RELATÓRIO DA EQUIPE", "", content["markdown"], "", f"Painel com o histórico: {link}"]
+    return subject, "\n".join(parts)
 
 
 def idempotency_key(workspace_id: str, blueprint_id: str, period_start: date) -> str:

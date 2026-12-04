@@ -1,6 +1,7 @@
 """Worker: agenda rodadas semanais e executa jobs da fila.
 
 Uso:  python -m bpi.worker
+Também despacha o outbox pelos conectores configurados em BPI_CHANNELS.
 Observação: o worker lê configurações de todos os workspaces (operação de sistema).
 Em produção, use `BPI_WORKER_DATABASE_URL` com o papel `bpi_worker` (BYPASSRLS e
 acesso a `job`); o trabalho de cada job roda sempre em workspace_tx (SET ROLE bpi_app).
@@ -18,7 +19,8 @@ import psycopg
 
 from bpi.blueprints.weekly_report import logic as WL
 from bpi.blueprints.weekly_report import service as weekly
-from bpi.core import queue
+from bpi.channels import connectors_from_env
+from bpi.core import dispatcher, queue
 from bpi.db import worker_connect
 
 log = logging.getLogger("bpi.worker")
@@ -90,18 +92,26 @@ def main() -> None:
                 "O worker precisa de um papel com BYPASSRLS (ex.: bpi_worker como LOGIN). "
                 "Configure BPI_WORKER_DATABASE_URL."
             )
+        connectors = connectors_from_env()
+        log.info("canais com conector: %s", ", ".join(f"{c}={k.name}" for c, k in connectors.items()) or "nenhum")
         last_tick = 0.0
         while True:
             now = utcnow()
             if time.monotonic() - last_tick > 60:
                 try:
                     queue.recover_stale(conn, now)
+                    dispatcher.housekeeping(conn, now)
                     tick_schedules(conn, now)
                 except Exception:  # noqa: BLE001 — o loop do worker não pode morrer
                     log.exception("falha no tick do worker")
                 last_tick = time.monotonic()
             while run_once(conn, utcnow(), worker_id):
                 pass
+            try:
+                while sum(dispatcher.dispatch_once(conn, connectors, utcnow()).values()):
+                    pass
+            except Exception:  # noqa: BLE001
+                log.exception("falha no despachante")
             time.sleep(5)
 
 

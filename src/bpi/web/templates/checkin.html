@@ -4,6 +4,14 @@
 <h1>Atualização semanal</h1>
 <p class="muted">{{ ctx.workspace_name }} · {{ ctx.participant_name }} · {{ ctx.workstream }} · responda até {{ deadline }}</p>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if in_grace %}
+  <div class="card attention">O prazo terminou, mas ainda recebemos sua atualização até {{ late_until }}. Ela entra marcada como “Entregue com atraso”.</div>
+{% endif %}
+{% if ctx.in_revision and not closed %}
+  <div class="card attention"><b>O gestor pediu um ajuste:</b>
+    <p>“{{ ctx.revision_comment }}”</p>
+    <p class="muted">Envie a versão corrigida abaixo; ela substitui a anterior no relatório.</p></div>
+{% endif %}
 {% if closed %}
   <div class="card">Esta rodada já foi fechada para revisão. A próxima chega na sexta.</div>
 {% else %}

@@ -17,13 +17,37 @@
     <details><summary>Ver relatório completo</summary><pre class="text">{{ c.markdown }}</pre></details>
     <form method="post" action="/w/{{ workspace_id }}/approvals/{{ it.id }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <label for="cm{{ loop.index }}">Comentário (opcional)</label>
+      <label for="cm{{ loop.index }}">Comentário (obrigatório para devolver; vai para quem corrige)</label>
       <input id="cm{{ loop.index }}" type="text" name="comment" maxlength="500">
-      <p><button name="decision" value="approve">Aprovar e publicar</button>
-         <button class="secondary" name="decision" value="reject">Devolver</button></p>
+      <fieldset class="muted" style="border:0;padding:0;margin:10px 0 0">
+        <legend>Devolver para (nenhum marcado = todos):</legend>
+        {% for e in c.entries %}
+          <label style="display:inline-block;font-weight:400;margin:4px 14px 0 0">
+            <input type="checkbox" name="return_to" value="{{ e.name }}"> {{ e.name }} <span class="muted">({{ e.status_label }})</span>
+          </label>
+        {% endfor %}
+      </fieldset>
+      <p><button name="decision" value="approve">Aprovar</button>
+         <button class="secondary" name="decision" value="reject">Devolver para correção</button></p>
+      <p class="muted">Aprovado antes do horário de entrega, vai ao painel nesse horário; depois dele, na hora.</p>
     </form>
   </div>
 {% else %}
   <div class="card muted">Nada pendente.</div>
 {% endfor %}
+
+{% if scheduled %}
+<h2>Aprovados, aguardando o horário de entrega</h2>
+{% for r in scheduled %}
+  <div class="card">Semana de {{ r.period_start.strftime('%d/%m/%Y') }} (#{{ r.run_number }}) · vai ao painel em {{ fmt(r.deliver_at, tz) }}</div>
+{% endfor %}
+{% endif %}
+
+{% if revisions %}
+<h2>Devolvidos para correção</h2>
+{% for r in revisions %}
+  <div class="card">Semana de {{ r.period_start.strftime('%d/%m/%Y') }} (#{{ r.run_number }}) · {{ (r.participants or [])|join(", ") }} · prazo {{ fmt(r.revision_deadline_at, tz) }}
+    <p class="muted">“{{ r.revision_comment }}”</p></div>
+{% endfor %}
+{% endif %}
 {% endblock %}

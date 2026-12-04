@@ -20,9 +20,9 @@ DEMO_PASSWORD = os.environ.get("BPI_DEMO_PASSWORD", "demo1234")
 
 PARAMS = {
     "participants": [
-        {"name": "Priya", "contact": "priya@demo.com.br", "channel": "web", "workstream": "Comercial"},
-        {"name": "Jonas", "contact": "jonas@demo.com.br", "channel": "email", "workstream": "Financeiro"},
-        {"name": "Mia", "contact": "mia@demo.com.br", "channel": "web", "workstream": "Operações"},
+        {"name": "Maria", "contact": "maria@demo.com.br", "channel": "web", "workstream": "Comercial"},
+        {"name": "José", "contact": "jose@demo.com.br", "channel": "email", "workstream": "Financeiro"},
+        {"name": "João Pedro", "contact": "joao.pedro@demo.com.br", "channel": "web", "workstream": "Operações"},
         {"name": "Ana", "contact": "ana@demo.com.br", "channel": "email", "workstream": "Marketing"},
     ],
     "recipients": ["diretoria@demo.com.br"],
@@ -31,9 +31,9 @@ PARAMS = {
 }
 
 ANSWERS = {
-    "Priya": (["Fechei 2 contratos novos (R$ 48 mil/ano).", "Negociar renovação do cliente X.", ""],
+    "Maria": (["Fechei 2 contratos novos (R$ 48 mil/ano).", "Negociar renovação do cliente X.", ""],
               "Renovação do cliente X: preciso de sim/não nos termos até quinta", (11, 5)),
-    "Jonas": (["Conciliação de novembro 90% concluída.", "Fechar os 2 bancos restantes.", ""], None, (18, 40)),
+    "José": (["Conciliação de novembro 90% concluída.", "Fechar os 2 bancos restantes.", ""], None, (18, 40)),
     "Ana": (["Campanha de fim de ano no ar.", "Relatório de resultados na segunda.", ""], None, (16, 0)),
 }
 

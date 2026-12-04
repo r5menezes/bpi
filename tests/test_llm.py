@@ -8,8 +8,8 @@ from bpi import llm
 
 BASE = {
     "summary": "4 de 5 atualizações recebidas em 4 frentes. 1 item(ns) aguardam decisão.",
-    "decisions": [{"item": "Renovação", "raised_by": "Priya", "workstream": "Comercial"}],
-    "coverage_gaps": [{"name": "Mia", "workstream": "Operações", "status": "Pendente"}],
+    "decisions": [{"item": "Renovação", "raised_by": "Maria", "workstream": "Comercial"}],
+    "coverage_gaps": [{"name": "João Pedro", "workstream": "Operações", "status": "Pendente"}],
     "kpis": {"submitted": 4, "total": 5, "needs_decision": 1},
     "generated_by": "regras",
 }
@@ -68,7 +68,7 @@ def test_numero_por_extenso_novo_cai_no_fallback():
 
 
 def test_nome_novo_cai_no_fallback():
-    ok = "Quatro de cinco áreas responderam; Priya pede uma decisão e falta a área de Operações."
+    ok = "Quatro de cinco áreas responderam; Maria pede uma decisão e falta a área de Operações."
     assert llm.refine_executive(BASE, provider=FakeProvider(ok))["summary"] == ok
     bad = "Quatro de cinco áreas responderam; Carlos pede uma decisão."
     assert llm.refine_executive(BASE, provider=FakeProvider(bad)) == BASE

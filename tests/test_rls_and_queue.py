@@ -8,7 +8,7 @@ from bpi.core import audit, queue
 from bpi.core.workspaces import create_workspace
 from bpi.db import workspace_tx
 
-T0 = datetime(2026, 11, 27, 11, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 12, 11, 11, 0, tzinfo=timezone.utc)
 
 
 def test_workspace_nao_enxerga_outro(conn):
