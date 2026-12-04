@@ -51,3 +51,46 @@ Use a semana corrente ou a próxima em relação à data de criação do exemplo
 passadas. Os testes usam a semana de **07/12/2026** (segunda): prazo sexta 11/12 às 18:00,
 carência até domingo 13/12 às 23:59, entrega segunda 14/12 às 08:00 (`tests/conftest.py`, `sp()`).
 Teste que dependa do relógio real deve fixá-lo (ex.: `monkeypatch.setattr(web, "now_utc", ...)`).
+
+## Rodar e testar
+
+- Python 3.12+; ambiente em `.venv` (`pip install -e ".[dev]"`).
+- Testes de banco exigem `BPI_TEST_DATABASE_URL` e o banco **precisa terminar em `_test`**: o
+  schema é derrubado e recriado a cada teste. Nunca aponte para o banco `bpi`.
+- Suíte completa, com as integrações: `BPI_OLLAMA_TEST=1 BPI_MAILPIT_TEST=1 pytest -q`.
+- Migrações: `python -m bpi.migrate`. Arquivo novo é `NNN_nome.sql`, em ordem; migração já
+  aplicada é imutável (mudou? crie a próxima).
+
+## Banco e isolamento
+
+- Toda transação de negócio roda em `workspace_tx` (`SET LOCAL ROLE bpi_app` +
+  `app.workspace_id`). Fora dele, só scripts administrativos e o worker (`bpi_worker`).
+- Papéis: `bpi_app` (RLS) na web e dentro de cada job; `bpi_worker` (BYPASSRLS + fila) só no
+  processo do worker. `BYPASSRLS` não é herdado por membership.
+- Tabela nova nasce com RLS habilitada e policy por `app.workspace_id`.
+- `audit_log` é append-only (privilégio + gatilho). Não altere nem apague eventos, nem "conserte"
+  o histórico em migração ou script.
+- Restauração de dump só com web e worker parados, e sempre para um backup com data no nome.
+
+## Código
+
+- `logic.py` = regras puras, números e prazos; `service.py` = orquestração e SQL. O LLM só
+  reescreve o `summary` da versão executiva, nunca cria número, prazo, nome ou decisão.
+- Toda ação externa passa por `approval_request` e `outbox_message`. Conector novo implementa
+  `send(OutboundMessage)` e usa `PermanentError` para falha definitiva.
+- Chamada de LLM sempre **fora** de transação.
+- Interface em PT-BR; timezone padrão do workspace `America/Sao_Paulo`; no banco, timestamps em
+  UTC (`timestamptz`).
+- Segredos só no `.env` (ignorado pelo git). Nunca em exemplo, documentação, teste, log ou commit.
+
+## Git
+
+- Branch de trabalho no padrão `sN-slug` (ex.: `s2-carencia-revisao-canais`); PR para a `main`.
+- Mensagem de commit em português, no imperativo ("Adiciona...", "Endurece...", "Padroniza...").
+- Não reescreva histórico já publicado. Mudou convenção? `AGENTS.md` e `tests/test_conventions.py`
+  vão no mesmo commit.
+
+## Contexto local (fora do repositório)
+
+O estado desta máquina (portas, serviços, dumps, senhas de demo, histórico do que foi feito) fica
+em `../AMBIENTE.md`, que não é versionado. Ele vale para este desktop, não para um clone novo.
