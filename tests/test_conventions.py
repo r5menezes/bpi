@@ -24,7 +24,8 @@ DOMINIOS = {"exemplo.com.br", "demo.com.br"}
 # Arquivos com exemplos (código de produção fica de fora: não tem pessoas).
 PY_FILES = sorted([*ROOT.glob("tests/*.py"), *ROOT.glob("scripts/*.py")])
 # AGENTS.md fica de fora: mostra contraexemplos de propósito.
-TEXT_FILES = sorted([ROOT / "README.md", ROOT / ".env.example",
+SKILL_FILES = sorted(ROOT.glob(".claude/skills/*/SKILL.md"))
+TEXT_FILES = sorted([ROOT / "README.md", ROOT / ".env.example", *SKILL_FILES,
                      *ROOT.glob("docs/**/*.md"), *ROOT.glob("src/bpi/web/templates/*.html")])
 
 _EMAIL_RE = re.compile(r"(?<![\w.+-])([\w.+{}-]+)@([a-z0-9-]+(?:\.[a-z0-9-]+)+)", re.IGNORECASE)
@@ -65,7 +66,8 @@ def email_valido(local: str, dominio: str) -> bool:
 def _emails(texto: str):
     for m in _EMAIL_RE.finditer(texto):
         local, dominio = m.group(1), m.group(2)
-        if dominio.lower() in _IGNORAR_DOMINIOS or "{" in local:
+        # URL de banco (postgres@127.0.0.1) não é e-mail: domínio numérico é IP.
+        if dominio.lower() in _IGNORAR_DOMINIOS or "{" in local or dominio.replace(".", "").isdigit():
             continue
         yield local, dominio
 
@@ -121,3 +123,26 @@ def test_emails_de_exemplo_seguem_a_convencao():
                 if not email_valido(local, dominio):
                     erros.append(f"{p.relative_to(ROOT)}:{n}: {local}@{dominio}")
     assert not erros, "E-mails fora da convenção (veja AGENTS.md):\n" + "\n".join(erros)
+
+
+def _frontmatter(path: Path) -> dict[str, str]:
+    texto = path.read_text(encoding="utf-8")
+    if not texto.startswith("---\n"):
+        return {}
+    bloco = texto[4:texto.find("\n---", 4)]
+    return {k.strip(): v.strip() for k, _, v in (l.partition(":") for l in bloco.splitlines()) if v}
+
+
+def test_skills_bem_formadas_e_listadas_no_agents_md():
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert SKILL_FILES, "nenhuma skill encontrada em .claude/skills/"
+    erros = []
+    for p in SKILL_FILES:
+        nome, fm = p.parent.name, _frontmatter(p)
+        if fm.get("name") != nome:
+            erros.append(f"{nome}: frontmatter 'name' deve ser {nome!r} (está {fm.get('name')!r})")
+        if len(fm.get("description", "")) < 40 or "Use " not in fm.get("description", ""):
+            erros.append(f"{nome}: 'description' precisa dizer o que faz e quando usar ('Use quando...')")
+        if f"| `{nome}` |" not in agents:
+            erros.append(f"{nome}: falta na tabela Skills do AGENTS.md")
+    assert not erros, "Skills fora do padrão (veja a skill criar-skill):\n" + "\n".join(erros)

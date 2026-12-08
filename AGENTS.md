@@ -90,6 +90,25 @@ Teste que dependa do relógio real deve fixá-lo (ex.: `monkeypatch.setattr(web,
 - Não reescreva histórico já publicado. Mudou convenção? `AGENTS.md` e `tests/test_conventions.py`
   vão no mesmo commit.
 
+## Skills (receitas de trabalho)
+
+Procedimentos que se repetem ficam em `.claude/skills/<nome>/SKILL.md`. No Claude Code viram
+comandos (`/testar`, `/gestor-projetos`...) e são acionados sozinhos pela descrição; **outros
+agentes**: quando a tarefa bater com a coluna "Quando usar", leia o `SKILL.md` e siga-o.
+
+| Skill | Quando usar |
+|---|---|
+| `testar` | rodar a suíte com segurança e interpretar falhas |
+| `ambiente-local` | subir/derrubar serviços, diagnosticar, backup e restauração |
+| `nova-migracao` | criar ou alterar tabela, coluna, função ou permissão |
+| `novo-blueprint` | implementar um blueprint do roadmap |
+| `novo-conector` | canal de saída novo (WhatsApp, Slack, Teams...) |
+| `gestor-projetos` | status, planejamento de sprint, decisões, riscos, explicar termos |
+| `criar-skill` | transformar um procedimento repetido em skill nova |
+
+Skill nova entra nesta tabela no mesmo commit (o teste de convenções verifica). Gestão do
+projeto (painel, decisões, glossário) fica em `docs/gestao/`.
+
 ## Contexto local (fora do repositório)
 
 O estado desta máquina (portas, serviços, dumps, senhas de demo, histórico do que foi feito) fica
