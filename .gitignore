@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+*.py[cod]
+.venv*/
+
+# Exports de conversa do Claude Code (/export): não versionar
+*-bpi_*.txt
