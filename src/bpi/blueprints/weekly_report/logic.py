@@ -52,6 +52,8 @@ class WeeklyParams(BaseModel):
     deliver_weekday: int = Field(default=0, ge=0, le=6)          # 0 = segunda da semana seguinte
     deliver_time: time = time(8, 0)                              # em que manhã/hora chega
     revision_hours: int = Field(default=24, ge=1, le=168)        # prazo para corrigir após "Devolver"
+    # Sem decisão do gestor, um único lembrete neste horário (a partir da entrega). None = sem lembrete.
+    approval_remind_time: time | None = time(14, 0)
 
     @model_validator(mode="after")
     def _validate(self) -> "WeeklyParams":
@@ -99,6 +101,13 @@ def build_schedule(week_start: date, tz_name: str, p: WeeklyParams) -> Schedule:
     return Schedule(ask_at, remind_at, deadline_at, deliver_at, close_at)
 
 
+def approval_reminder_at(compiled_at: datetime, deliver_at: datetime, at: time, tz_name: str) -> datetime:
+    """Primeiro horário `at` depois da compilação e da entrega prevista (nunca no fim de semana anterior)."""
+    base = max(compiled_at, deliver_at).astimezone(ZoneInfo(tz_name))
+    remind = datetime.combine(base.date(), at, base.tzinfo)
+    return remind if remind > base else remind + timedelta(days=1)
+
+
 # ----------------------------------------------------------------------------
 # Status por pessoa
 # ----------------------------------------------------------------------------
@@ -141,6 +150,7 @@ class Entry:
     attention_item: str | None = None
     response_id: str | None = None
     revision: Literal["requested", "done"] | None = None   # correção pedida pelo gestor / já feita
+    highlight: str | None = None   # primeira resposta, nas palavras da pessoa (título no book)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,6 +165,7 @@ class Entry:
             "response_id": self.response_id,
             "revision": self.revision,
             "revision_label": REVISION_LABEL.get(self.revision),
+            "highlight": self.highlight,
         }
 
 
@@ -225,6 +236,78 @@ def draft_executive_fallback(entries: list[Entry]) -> dict[str, Any]:
     return {"summary": summary, "decisions": decisions, "coverage_gaps": gaps, "kpis": k, "generated_by": "regras"}
 
 
+def _clip(text: str, limit: int = 120) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def tz_label(tz_name: str) -> str:
+    return "horário de Brasília" if tz_name == "America/Sao_Paulo" else tz_name
+
+
+def build_book(
+    content: dict[str, Any], published_at: datetime, tz_name: str, history: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Book da semana aprovada: o formato de entrega final (`bpi.core.book`).
+
+    Usa só o conteúdo aprovado; nada é recalculado nem resumido. `history` vem em ordem
+    cronológica, com `week_start`, `on_time` e `total`.
+    """
+    tz = ZoneInfo(tz_name)
+
+    def when(iso: str | datetime) -> str:
+        dt = datetime.fromisoformat(iso) if isinstance(iso, str) else iso
+        return f"{dt.astimezone(tz):%d/%m às %H:%M}"
+
+    k = content["kpis"]
+    entries = content["entries"]
+    anchor = {e["name"]: f"resposta-{i}" for i, e in enumerate(entries, 1)}
+
+    def finding(e: dict[str, Any], title: str) -> dict[str, Any]:
+        sent = f"Enviada em {when(e['received_at'])} · {e['status_label'].lower()}." if e["received_at"] else ""
+        return {"anchor": anchor[e["name"]], "source": f"Resposta de {e['name']} · {e['workstream']}",
+                "title": _clip(title), "detail": sent, "revision": e.get("revision_label")}
+
+    decisions = [dict(finding(e, e["attention_item"]), tag="Precisa de decisão", tone="warn")
+                 for e in entries if e["attention_item"]]
+    others = [dict(finding(e, e.get("highlight") or e["text"]), tag=e["status_label"],
+                   tone="warn" if e["status"] == "late" else "ok")
+              for e in entries if e["text"] and not e["attention_item"]]
+    missing = [{"name": e["name"], "workstream": e["workstream"], "status": e["status_label"]}
+               for e in entries if not e["text"]]
+
+    sched = content.get("schedule")
+    flow = []
+    if sched:
+        flow = [f"Pedido a cada pessoa: {when(sched['ask_at'])}",
+                f"Lembrete a quem não respondeu: {when(sched['remind_at'])}",
+                f"Prazo de resposta: {when(sched['deadline_at'])}",
+                f"Fim da carência: {when(sched['close_at'])}",
+                "Compilação em ordem fixa e revisão do gestor",
+                f"Publicação: {when(published_at)}"]
+
+    week = date.fromisoformat(content["week_start"])
+    executive = content.get("executive")
+    return {
+        "title": "Relatório semanal da equipe",
+        "subtitle": f"Semana de {week:%d/%m/%Y} · cada item com a sua fonte",
+        "kpis": [("Enviados", f"{k['submitted']} de {k['total']}"), ("Decisões", k["needs_decision"]),
+                 ("Pendências", k["pending"])],
+        "status": f"Aprovado e publicado em {when(published_at)} ({tz_label(tz_name)})"
+                  f" · execução #{content['run_number']}",
+        "summary": executive["summary"] if executive else None,
+        "findings": decisions + others,
+        "missing": missing,
+        "originals": [{"anchor": anchor[e["name"]], "name": e["name"], "workstream": e["workstream"],
+                       "status": e["status_label"], "text": e["text"] or "Sem resposta ao pedido."}
+                      for e in entries],
+        "history_title": "Envios no prazo por semana",
+        "history": [{"label": f"{h['week_start']:%d/%m}", "value": h["on_time"], "total": h["total"],
+                     "percent": round(100 * h["on_time"] / (h["total"] or 1))} for h in history],
+        "flow": flow,
+    }
+
+
 def render_publication(content: dict[str, Any], link: str) -> tuple[str, str]:
     """E-mail (texto) da semana aprovada: o próprio painel, para quem lê fora do sistema.
 
@@ -247,7 +330,9 @@ def render_publication(content: dict[str, Any], link: str) -> tuple[str, str]:
         if ex.get("coverage_gaps"):
             gaps = ", ".join(f"{g['name']} ({g['status']})" for g in ex["coverage_gaps"])
             parts += [f"Sem resposta ou fora do prazo: {gaps}", ""]
-    parts += ["RELATÓRIO DA EQUIPE", "", content["markdown"], "", f"Painel com o histórico: {link}"]
+    parts += ["RELATÓRIO DA EQUIPE", "", content["markdown"], "",
+              "O book completo vai em anexo: abra no navegador, sem login.",
+              f"Painel com o histórico: {link}"]
     return subject, "\n".join(parts)
 
 

@@ -22,8 +22,10 @@ calcula (em código) e redige; nada sai para ninguém antes da aprovação do ge
 | Versão executiva | ⚙️ regras por padrão; Ollama opcional (mesmo schema), chamado fora de transação |
 | Despachante do outbox com conectores por canal (`BPI_CHANNELS`); e-mail via SMTP (Mailpit em dev); retry com backoff, expiração, entrega pelo menos uma vez | ✅ testado |
 | E-mail de publicação leva o painel (resumo executivo, decisões, lacunas, relatório da equipe) | ✅ testado |
+| Book (entrega final): achados com fonte, histórico e fluxo; vai anexo, abre sem login | ✅ testado |
+| Um lembrete ao gestor se a aprovação ficar pendente (padrão: 14:00 do dia da entrega) | ✅ testado |
 | Conectores de chat (WhatsApp, Slack, Teams...) | ⏳ interface pronta; falta implementar cada conector |
-| 3.5 Campanha · 3.3 Contratos e pagamentos · 3.4 Coleções · 3.2 Book da diretoria · Grant Radar | ⏳ roadmap |
+| 3.5 Campanha · 3.3 Contratos e pagamentos · 3.4 Coleções · 3.2 Visão consolidada dos books para a diretoria · Grant Radar | ⏳ roadmap |
 
 ## Rodar localmente
 

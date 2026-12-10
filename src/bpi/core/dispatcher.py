@@ -99,6 +99,7 @@ def dispatch_once(
         msg = OutboundMessage(
             id=str(row["id"]), workspace_id=str(row["workspace_id"]), channel=row["channel"],
             recipient=row["recipient"], subject=row["subject"], body=row["body"],
+            attachment_name=row["attachment_name"], attachment_html=row["attachment_html"],
         )
         try:
             ref = connectors[row["channel"]].send(msg)

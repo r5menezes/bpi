@@ -1,7 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Painel semanal{% endblock %}
 {% block content %}
-<h1>Painel semanal</h1>
 {% if not selected %}
   <div class="card">Nenhuma semana aprovada ainda. O painel só muda quando um gestor aprova uma semana.</div>
 {% else %}
@@ -17,45 +16,6 @@
     <button class="secondary" type="submit">Ver</button>
   </form>
 
-  <div class="card kpis">
-    <div class="kpi"><span class="muted">Enviados</span><b>{{ c.kpis.submitted }} de {{ c.kpis.total }}</b></div>
-    <div class="kpi"><span class="muted">Precisam de decisão</span><b>{{ c.kpis.needs_decision }}</b></div>
-    <div class="kpi"><span class="muted">Frentes</span><b>{{ c.kpis.workstreams }}</b></div>
-    <div class="kpi"><span class="muted">Pendentes</span><b>{{ c.kpis.pending }}</b></div>
-  </div>
-
-  {% if trend|length > 1 %}
-  <div class="card">
-    <span class="muted">Envios no prazo, últimas {{ trend|length }} semanas</span>
-    <div class="bars" role="img" aria-label="Envios no prazo por semana">
-      {% for t in trend %}<div title="{{ t.week_start }}: {{ t.on_time }} de {{ t.total }}" style="height: {{ (100 * t.on_time / (t.total or 1))|round }}%"></div>{% endfor %}
-    </div>
-  </div>
-  {% endif %}
-
-  {% if c.executive %}
-  <h2>Versão executiva</h2>
-  <div class="card"><p>{{ c.executive.summary }}</p>
-    {% if c.executive.coverage_gaps %}<p class="muted">Sem resposta ou fora do prazo: {% for g in c.executive.coverage_gaps %}{{ g.name }} ({{ g.status }}){% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
-  </div>
-  {% endif %}
-
-  <h2>Atenção</h2>
-  {% for e in c.entries if e.attention_item %}
-    <div class="card attention"><span class="tag pending">Precisa de decisão</span>
-      <p><b>{{ e.attention_item }}</b></p><p class="muted">Levantado por {{ e.name }} · {{ e.workstream }}</p></div>
-  {% else %}
-    <div class="card muted">Nenhum item nesta semana.</div>
-  {% endfor %}
-
-  <h2>Equipe, nas próprias palavras</h2>
-  {% for e in c.entries %}
-    <div class="card">
-      <b>{{ e.name }}</b> <span class="tag {{ e.status }}">{{ e.status_label }}</span>{% if e.revision_label %} <span class="tag">{{ e.revision_label }}</span>{% endif %}
-      <span class="muted"> · {{ e.workstream }} · {{ e.channel }}</span>
-      <p class="text">{{ e.text or "Nada registrado. Sem resposta ao pedido." }}</p>
-    </div>
-  {% endfor %}
-  <p class="muted">Aprovado em {{ selected.published_at.strftime('%d/%m/%Y %H:%M') }} UTC · execução #{{ selected.run_number }}</p>
+  {% include "_book.html" %}
 {% endif %}
 {% endblock %}

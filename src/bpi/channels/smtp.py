@@ -58,6 +58,8 @@ class SmtpConnector:
         em["X-BPI-Message-Id"] = msg.id
         em["X-BPI-Workspace"] = msg.workspace_id
         em.set_content(msg.body)
+        if msg.attachment_html and msg.attachment_name:
+            em.add_attachment(msg.attachment_html, subtype="html", filename=msg.attachment_name)
         return em
 
     def send(self, msg: OutboundMessage) -> str | None:

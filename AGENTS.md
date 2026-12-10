@@ -47,8 +47,8 @@ Demo"). Elenco padrão do blueprint 3.1, mantenha-o estável entre testes, demo 
 
 ## Datas nos exemplos
 
-Use a semana corrente ou a próxima em relação à data de criação do exemplo, nunca semanas
-passadas. Os testes usam a semana de **07/12/2026** (segunda): prazo sexta 11/12 às 18:00,
+Use a semana corrente ou a próxima em relação à data de criação do exemplo. Semanas anteriores
+são permitidas **só como histórico** (seed, demo, gráficos), sempre com dados fictícios. Os testes usam a semana de **07/12/2026** (segunda): prazo sexta 11/12 às 18:00,
 carência até domingo 13/12 às 23:59, entrega segunda 14/12 às 08:00 (`tests/conftest.py`, `sp()`).
 Teste que dependa do relógio real deve fixá-lo (ex.: `monkeypatch.setattr(web, "now_utc", ...)`).
 
@@ -76,6 +76,8 @@ Teste que dependa do relógio real deve fixá-lo (ex.: `monkeypatch.setattr(web,
 
 - `logic.py` = regras puras, números e prazos; `service.py` = orquestração e SQL. O LLM só
   reescreve o `summary` da versão executiva, nunca cria número, prazo, nome ou decisão.
+- A entrega final de todo blueprint é um **book** (`bpi.core.book`): indicadores, achados com
+  fonte e situação, histórico e fluxo. O mesmo arquivo vai ao painel e anexo, sem exigir login.
 - Toda ação externa passa por `approval_request` e `outbox_message`. Conector novo implementa
   `send(OutboundMessage)` e usa `PermanentError` para falha definitiva.
 - Chamada de LLM sempre **fora** de transação.

@@ -19,10 +19,12 @@ def queue_message(
     *,
     channel: str = "email",
     related_run: uuid.UUID | str | None = None,
+    attachment: tuple[str, str] | None = None,   # (nome do arquivo, HTML)
 ) -> uuid.UUID:
+    name, html = attachment or (None, None)
     row = conn.execute(
-        "insert into outbox_message (workspace_id, channel, recipient, subject, body, related_run)"
-        " values (%s, %s, %s, %s, %s, %s) returning id",
-        (workspace_id, channel, recipient, subject, body, related_run),
+        "insert into outbox_message (workspace_id, channel, recipient, subject, body, related_run,"
+        " attachment_name, attachment_html) values (%s, %s, %s, %s, %s, %s, %s, %s) returning id",
+        (workspace_id, channel, recipient, subject, body, related_run, name, html),
     ).fetchone()
     return row["id"]

@@ -2,37 +2,37 @@
 
 Mantido pela skill `gestor-projetos`. Fatos vêm do git e dos testes; se divergir, o git vence.
 
-## Status (07/12/2026)
+## Status (10/12/2026)
 
-🟡 **Amarelo.** O blueprint 3.1 (relatório semanal) está completo e testado, mas a sprint S2 ainda
-não foi enviada ao GitHub nem revisada em PR.
+🟢 **Verde.** O primeiro modelo (relatório semanal) está fechado e testado; falta revisar o PR da S2.
 
 | Sprint | Branch | Situação |
 |---|---|---|
 | S1 Núcleo + relatório semanal + autenticação | `s1-*` | ✅ concluída (PR #1, 03/12/2026) |
-| S2 Carência, revisão e canais | `s2-carencia-revisao-canais` | 🟡 3 commits locais, falta push + PR |
+| S2 Carência, revisão, canais e book | `s2-carencia-revisao-canais` | 🟡 no GitHub; falta abrir e revisar o PR |
+| S3 Bases de exemplo e Contas a receber | a criar | ⏳ |
 
-**Saúde do código:** 91 testes (90 passam; a integração com Mailpit precisa do Mailpit no ar).
+**Saúde do código:** 97 testes: 95 passam, 2 pulados (integrações Ollama e Mailpit). Rodado em 10/12/2026.
 
 ## Próximos passos
 
 | # | Passo | Esforço | Valor | Depende de |
 |---|---|---|---|---|
-| 1 | Enviar S2 ao GitHub e abrir PR para a `main` | P | alto (fecha a sprint) | ok do dono |
-| 2 | Escolher o próximo blueprint do roadmap | P | alto (define S3) | decisão D3 |
-| 3 | Regravar vídeo e screenshots da demo com o elenco novo | M | médio (vendas) | decisão D2 |
-| 4 | Alerta de job que falhou de vez (rodada parada sem aviso) | P | médio | — |
+| 1 | Abrir e revisar o PR da S2 | P | alto (fecha a sprint) | dono |
+| 2 | Desenhar contas a receber e criar as planilhas de exemplo | M | alto | dono (regras de negócio) |
+| 3 | Tela de configuração do relatório (hoje só um desenvolvedor configura) | M | alto para o piloto | — |
+| 4 | Alerta de job que falhou de vez | P | médio | — |
+| 5 | Pôr `demo/` sob backup e regravar com o book | M | médio | D2 |
 
 ## Roadmap (do README)
 
-3.5 Campanha · 3.3 Contratos e pagamentos · 3.4 Coleções · 3.2 Book da diretoria · Grant Radar ·
+3.5 Campanha · 3.3 Contratos e pagamentos · 3.4 Coleções · 3.2 Visão consolidada dos books · Grant Radar ·
 conectores de chat (WhatsApp, Slack, Teams). Ordem ainda **não decidida** (D3).
 
 ## Decisões pendentes
 
 | ID | Pergunta | Opções | Recomendação |
 |---|---|---|---|
-| D1 | O seed da demo pode criar semanas passadas para o painel ter histórico? | (a) sim, exceção na regra de datas; (b) não, histórico só com uso real | (a): demo sem histórico vende menos; registrar a exceção no `AGENTS.md` |
 | D2 | Regravar a demo agora ou depois da S3? | agora / depois | agora, se houver reunião com cliente em vista; senão depois |
 | D3 | Qual o próximo blueprint? | ver roadmap | 3.3 Contratos e pagamentos: mais próximo de finanças, onde você valida o problema sozinho |
 
@@ -40,9 +40,9 @@ conectores de chat (WhatsApp, Slack, Teams). Ordem ainda **não decidida** (D3).
 
 | Risco | Prob. | Impacto | Mitigação | Dono |
 |---|---|---|---|---|
-| Trabalho só local (S2 sem push): perda se o disco falhar | média | alto | push da branch | dono |
+| Pasta `demo/` sem backup (fora do git): perda se o disco falhar | média | médio | passo 5 | dono |
+| PR único da S2 + 4 blueprints fica grande demais para revisar | média | médio | um PR por blueprint, cada um em branch própria | dono |
 | Job que falha de vez deixa a rodada parada sem ninguém saber | baixa | alto | passo 4 | dev |
-| Agente rodando como root cria arquivos com dono errado | média | baixo | abrir o Claude Code como o usuário normal | dono |
 | Demo mostra nomes e fluxo antigos | alta | médio | D2 | dono |
 
 ## Dívidas técnicas (pequenas, sem urgência)

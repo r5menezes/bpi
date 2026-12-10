@@ -40,6 +40,9 @@ src/bpi/blueprints/<id>/
 - LLM: fora de transação, com fallback por regras e validação (veja `_executive_draft`).
 - Tabelas: skill `nova-migracao`. Telas: templates em `src/bpi/web/templates/`, PT-BR.
 
+A entrega final é um book: monte o dicionário em `logic.py` (modelo: `build_book`) e renderize
+com `bpi.core.book.render`. Não crie outro formato de relatório.
+
 ## 3. Testes (mínimo)
 
 - `tests/test_<id>_logic.py`: regras puras, sem banco (rápidos).

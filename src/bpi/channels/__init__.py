@@ -28,6 +28,8 @@ class OutboundMessage:
     recipient: str        # e-mail, telefone, id de usuário/canal no chat... (depende do canal)
     subject: str
     body: str
+    attachment_name: str | None = None   # arquivo HTML anexo (ex.: o book); chat pode ignorar
+    attachment_html: str | None = None
 
 
 class Connector(Protocol):

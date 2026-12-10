@@ -329,7 +329,7 @@ def board_page(request: Request, workspace_id: uuid.UUID, week: str | None = Non
     selected = next((w for w in weeks if week and str(w["period_start"]) == week), weeks[0] if weeks else None)
     return templates.TemplateResponse(request, "board.html", {
         "weeks": weeks, "selected": selected, "workspace_id": workspace_id,
-        "trend": weekly.submission_trend(conn, workspace_id),
+        "book": weekly.board_book(conn, workspace_id, weeks, selected) if selected else None,
     })
 
 

@@ -1,0 +1,80 @@
+<style>
+  .book { overflow-wrap:anywhere; }
+  .book > input { position:absolute; opacity:0; }
+  .book > label { display:inline-block; margin:0 18px 0 0; padding-bottom:6px; color:var(--muted); cursor:pointer; font-weight:600; }
+  .book > input:checked + label { color:var(--text); border-bottom:2px solid var(--accent); }
+  .book > input:focus-visible + label { outline:2px solid var(--accent); }
+  .book > section { display:none; border-top:1px solid var(--border); }
+  #tab-report:checked ~ .report, #tab-flow:checked ~ .flow { display:block; }
+  .book .numbers { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:12px; margin:14px 0; }
+  .book .numbers b { display:block; font-size:1.7rem; color:var(--accent); }
+  .book .findings { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+  .book .findings .card { margin:0; }
+  .book .findings .top { grid-column:1/-1; border-left:4px solid var(--accent); }
+  .book .findings h3 { font-size:1.05rem; margin:6px 0; }
+  .book a { color:var(--accent); font-size:.85rem; }
+  .book .badge { display:inline-block; font-size:.75rem; font-weight:600; padding:2px 8px; border-radius:6px; background:var(--ok-bg); }
+  .book .badge.warn { color:var(--warn); background:var(--warn-bg); }
+  .book .history { display:flex; gap:8px; align-items:flex-end; }
+  .book .history div { flex:1; max-width:80px; text-align:center; font-size:.75rem; color:var(--muted); }
+  .book .history svg { display:block; width:100%; height:70px; }
+  .book .history rect { fill:var(--accent); }
+  .book .original { white-space:pre-wrap; }
+</style>
+<div class="book">
+  <input type="radio" name="tab" id="tab-report" checked><label for="tab-report">Relatório</label>
+  {% if book.flow %}<input type="radio" name="tab" id="tab-flow"><label for="tab-flow">Fluxo</label>{% endif %}
+
+  <section class="report">
+    <h1>{{ book.title }}</h1>
+    <div class="muted">{{ book.subtitle }}</div>
+    <div class="numbers">
+      {% for label, value in book.kpis %}<div><span class="muted">{{ label }}</span><b>{{ value }}</b></div>{% endfor %}
+    </div>
+    <p class="muted">{{ book.status }}</p>
+    {% if book.summary %}<div class="card">{{ book.summary }}</div>{% endif %}
+
+    <h2>Achados</h2>
+    <div class="findings">
+      {% for f in book.findings %}
+      <article class="card{% if loop.first %} top{% endif %}">
+        <a href="#{{ f.anchor }}">↗ {{ f.source }}</a>
+        <h3>{{ f.title }}</h3>
+        <span class="badge {{ f.tone }}">{{ f.tag }}</span>{% if f.revision %} <span class="badge">{{ f.revision }}</span>{% endif %}
+        <div class="muted">{{ f.detail }}</div>
+      </article>
+      {% else %}
+      <div class="card muted">Nenhuma resposta nesta semana.</div>
+      {% endfor %}
+    </div>
+    {% for m in book.missing %}
+    <div class="card"><b>{{ m.name }} · {{ m.workstream }}</b> <span class="badge warn">{{ m.status }}</span>
+      <div class="muted">Nada foi registrado nem estimado.</div></div>
+    {% endfor %}
+
+    <h2>Fontes, nas próprias palavras</h2>
+    {% for o in book.originals %}
+    <div class="card" id="{{ o.anchor }}"><b>{{ o.name }}</b> <span class="muted">· {{ o.workstream }} · {{ o.status }}</span>
+      <div class="original">{{ o.text }}</div></div>
+    {% endfor %}
+
+    {% if book.history|length > 1 %}
+    <h2>{{ book.history_title }}</h2>
+    <div class="history">
+      {% for h in book.history %}
+      <div title="{{ h.label }}: {{ h.value }} de {{ h.total }}">
+        <svg viewBox="0 0 10 100" preserveAspectRatio="none" role="img" aria-label="{{ h.label }}: {{ h.value }} de {{ h.total }}"><rect x="0" y="{{ 100 - h.percent }}" width="10" height="{{ h.percent }}"/></svg>
+        {{ h.label }}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </section>
+
+  {% if book.flow %}
+  <section class="flow">
+    <h1>Como este relatório é feito</h1>
+    <ol>{% for step in book.flow %}<li>{{ step }}</li>{% endfor %}</ol>
+  </section>
+  {% endif %}
+</div>

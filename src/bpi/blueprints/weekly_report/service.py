@@ -13,7 +13,7 @@ import psycopg
 
 from bpi import llm
 from bpi.blueprints.weekly_report import logic as L
-from bpi.core import audit, queue
+from bpi.core import audit, book, queue
 from bpi.core.outbox import queue_message
 from bpi.core.workspaces import Forbidden, member_role
 from bpi.db import J, workspace_tx
@@ -308,7 +308,7 @@ def _entries(conn: psycopg.Connection, cycle: dict[str, Any], params: L.WeeklyPa
     rows = conn.execute(
         "select q.participant_name, q.workstream, q.channel, q.revision_requested_at,"
         " resp.id as response_id, resp.received_at, resp.text, resp.attention_item,"
-        " resp.channel as resp_channel,"
+        " resp.channel as resp_channel, resp.answers,"
         " (select min(x.received_at) from checkin_response x where x.request_id = q.id) as first_received_at"
         " from checkin_request q left join lateral ("
         "   select * from checkin_response x where x.request_id = q.id"
@@ -335,6 +335,7 @@ def _entries(conn: psycopg.Connection, cycle: dict[str, Any], params: L.WeeklyPa
             attention_item=r["attention_item"],
             response_id=str(r["response_id"]) if r["response_id"] else None,
             revision=revision(r),
+            highlight=next((p["answer"] for p in (r["answers"] or []) if p["answer"]), None),
         )
         for r in rows
     ]
@@ -417,6 +418,7 @@ def compile_cycle(
             "entries": [e.to_dict() for e in entries],
             "markdown": L.render_markdown(cycle["week_start"], run["run_number"], entries, _tz(conn)),
             "executive": executive,
+            "schedule": {k: cycle[k].isoformat() for k in ("ask_at", "remind_at", "deadline_at", "close_at")},
         }
         art_id = conn.execute(
             "insert into artifact (workspace_id, run_id, kind, version, content)"
@@ -443,6 +445,10 @@ def compile_cycle(
         ).fetchone()["id"]
         conn.execute("update workflow_run set status = 'awaiting_approval' where id = %s", (run_id,))
 
+        if params.approval_remind_time is not None:
+            remind_at = L.approval_reminder_at(now, cycle["deliver_at"], params.approval_remind_time, _tz(conn))
+            queue.enqueue(conn, workspace_id, "weekly.approval_remind", {"approval_id": str(approval_id)},
+                          remind_at, dedupe_key=f"weekly.approval_remind:{approval_id}")
         k = content["kpis"]
         for email in params.approver_emails:
             queue_message(
@@ -565,9 +571,37 @@ def _publish(
     conn.execute("update workflow_run set status = 'published', finished_at = %s where id = %s", (now, run_id))
     link = f"{base_url()}/w/{workspace_id}/board"
     subject, body = L.render_publication(content, link)
+    # Quem recebe não precisa de conta: o book vai anexo, num arquivo único.
+    week = conn.execute("select period_start from workflow_run where id = %s", (run_id,)).fetchone()["period_start"]
+    history = _trend([r for r in _published(conn) if r["period_start"] <= week])
+    html = book.render(L.build_book(content, now, _tz(conn), history))
     for email in params.recipients:
-        queue_message(conn, workspace_id, email, subject, body, related_run=run_id)
+        queue_message(conn, workspace_id, email, subject, body, related_run=run_id,
+                      attachment=(f"relatorio-semanal-{week.isoformat()}.html", html))
     audit.log(conn, workspace_id, actor, "artifact.published", f"artifact:{art_id}", after={"link": link})
+
+
+def handle_approval_remind(
+    conn: psycopg.Connection, workspace_id: uuid.UUID, payload: dict[str, Any], now: datetime
+) -> None:
+    """Um único lembrete ao gestor se a aprovação continua pendente (nunca publica sozinho)."""
+    with workspace_tx(conn, workspace_id):
+        appr = conn.execute(
+            "select a.status, a.run_id, c.params from approval_request a"
+            " join workflow_run r on r.id = a.run_id join blueprint_config c on c.id = r.blueprint_config_id"
+            " where a.id = %s",
+            (payload["approval_id"],),
+        ).fetchone()
+        if appr is None or appr["status"] != "pending":
+            return
+        for email in L.WeeklyParams.model_validate(appr["params"]).approver_emails:
+            queue_message(
+                conn, workspace_id, email, "Lembrete: relatório semanal aguarda sua revisão",
+                f"O relatório só sai depois da sua decisão.\n"
+                f"Revisar e aprovar: {base_url()}/w/{workspace_id}/approvals\n",
+                related_run=appr["run_id"],
+            )
+        audit.log(conn, workspace_id, "system", "approval.reminded", f"approval_request:{payload['approval_id']}")
 
 
 def handle_publish(conn: psycopg.Connection, workspace_id: uuid.UUID, payload: dict[str, Any], now: datetime) -> None:
@@ -636,13 +670,34 @@ def _return_for_revision(
 # ----------------------------------------------------------------------------
 # Leitura: painel (só semanas aprovadas) e fila de aprovações
 # ----------------------------------------------------------------------------
+def _published(conn: psycopg.Connection) -> list[dict[str, Any]]:
+    """Semanas publicadas, da mais nova para a mais antiga (dentro de workspace_tx)."""
+    return conn.execute(
+        "select a.id, a.content, a.published_at, r.run_number, r.period_start"
+        " from artifact a join workflow_run r on r.id = a.run_id"
+        " where a.kind = 'team_report' and a.published order by r.period_start desc"
+    ).fetchall()
+
+
 def board(conn: psycopg.Connection, workspace_id: uuid.UUID) -> list[dict[str, Any]]:
     with workspace_tx(conn, workspace_id):
-        return conn.execute(
-            "select a.id, a.content, a.published_at, r.run_number, r.period_start"
-            " from artifact a join workflow_run r on r.id = a.run_id"
-            " where a.kind = 'team_report' and a.published order by r.period_start desc"
-        ).fetchall()
+        return _published(conn)
+
+
+def _trend(rows: list[dict[str, Any]], weeks: int = 8) -> list[dict[str, Any]]:
+    """Envios no prazo por semana, em ordem cronológica, a partir das linhas de `_published`."""
+    return [{"week_start": r["period_start"], "on_time": r["content"]["kpis"]["submitted"] - r["content"]["kpis"]["late"],
+             "total": r["content"]["kpis"]["total"]} for r in reversed(rows[:weeks])]
+
+
+def board_book(
+    conn: psycopg.Connection, workspace_id: uuid.UUID, weeks: list[dict[str, Any]], selected: dict[str, Any]
+) -> dict[str, Any]:
+    """Book da semana escolhida no painel, com o histórico até ela (fuso do workspace)."""
+    with workspace_tx(conn, workspace_id):
+        tz = _tz(conn)
+    history = _trend([w for w in weeks if w["period_start"] <= selected["period_start"]])
+    return L.build_book(selected["content"], selected["published_at"], tz, history)
 
 
 def pending_approvals(conn: psycopg.Connection, workspace_id: uuid.UUID) -> list[dict[str, Any]]:
@@ -678,17 +733,11 @@ def in_revision(conn: psycopg.Connection, workspace_id: uuid.UUID) -> list[dict[
         ).fetchall()
 
 
-def submission_trend(conn: psycopg.Connection, workspace_id: uuid.UUID, weeks: int = 8) -> list[dict[str, Any]]:
-    """Envios no prazo por semana (para o gráfico do painel), a partir dos relatórios publicados."""
-    rows = board(conn, workspace_id)[:weeks]
-    return [{"week_start": r["period_start"], "on_time": r["content"]["kpis"]["submitted"] - r["content"]["kpis"]["late"],
-             "total": r["content"]["kpis"]["total"]} for r in reversed(rows)]
-
-
 JOB_HANDLERS = {
     "weekly.ask": handle_ask,
     "weekly.remind": handle_remind,
     "weekly.compile": lambda conn, ws, payload, now: compile_cycle(
         conn, ws, payload["run_id"], now, expected_round=payload.get("round")),
     "weekly.publish": handle_publish,
+    "weekly.approval_remind": handle_approval_remind,
 }
