@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Entrar{% endblock %}
+{% block content %}
+<h1>Entrar</h1>
+<p class="muted">Acesso da liderança ao painel e às aprovações.</p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<form method="post" action="/login" class="card">
+  <input type="hidden" name="next" value="{{ next }}">
+  <label for="email">E-mail</label>
+  <input id="email" type="email" name="email" autocomplete="username" required autofocus>
+  <label for="password">Senha</label>
+  <input id="password" type="password" name="password" autocomplete="current-password" required>
+  <p><button type="submit">Entrar</button></p>
+</form>
+{% endblock %}

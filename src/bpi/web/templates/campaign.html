@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Campanha{% endblock %}
+{% block content %}
+<h1>Campanha</h1>
+<div class="muted">{{ user }} · <a href="/w/{{ workspace_id }}/approvals">aprovações</a> ·
+  <a href="/w/{{ workspace_id }}/receivables">contratos e pagamentos</a></div>
+{% if ok %}<div class="card">{{ ok }}</div>{% endif %}
+{% if error %}<div class="card error">{{ error }}</div>{% endif %}
+<div class="card">
+  <h2>Enviar export</h2>
+  <form method="post" action="/w/{{ workspace_id }}/campaign/import" enctype="multipart/form-data">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <label for="channel">Canal</label>
+    <input id="channel" name="channel" placeholder="Instagram" required>
+    <label for="file">CSV</label>
+    <input id="file" type="file" name="file" accept=".csv,text/csv" required>
+    <p class="muted">Colunas: data, ID, título, impressões, cliques e engajamentos.
+      Seguidores é opcional. Export sem coluna obrigatória é recusado.</p>
+    <button type="submit">Importar export</button>
+  </form>
+</div>
+<div class="card">
+  <h2>Gerar book</h2>
+  <form method="post" action="/w/{{ workspace_id }}/campaign/run">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <button type="submit">Calcular campanha</button>
+  </form>
+</div>
+{% if runs %}
+<h2>Books publicados</h2>
+{% for run in runs %}
+<div class="card"><b>Semana de {{ run.period_start.strftime('%d/%m/%Y') }}</b>
+  <span class="tag">publicado</span>
+  <p>{{ run.content.kpis.posts }} postagem(ns) · {{ run.content.kpis.engagement_rate }}% de engajamento</p>
+</div>
+{% endfor %}
+{% else %}
+<div class="card muted">Nenhum book de campanha publicado ainda.</div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Atualização semanal{% endblock %}
+{% block content %}
+<h1>Atualização semanal</h1>
+<p class="muted">{{ ctx.workspace_name }} · {{ ctx.participant_name }} · {{ ctx.workstream }} · responda até {{ deadline }}</p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if in_grace %}
+  <div class="card attention">O prazo terminou, mas ainda recebemos sua atualização até {{ late_until }}. Ela entra marcada como “Entregue com atraso”.</div>
+{% endif %}
+{% if ctx.in_revision and not blocked %}
+  <div class="card attention"><b>O gestor pediu um ajuste:</b>
+    <p>“{{ ctx.revision_comment }}”</p>
+    <p class="muted">Sua última resposta já está no formulário: ajuste o que for preciso e envie.
+       A nova versão substitui a anterior no relatório.</p></div>
+{% endif %}
+{% if blocked %}
+  <div class="card">{{ blocked }}</div>
+{% else %}
+<form method="post" class="card">
+  {% for q in ctx.questions %}
+    <label for="a{{ loop.index0 }}">{{ q }}</label>
+    <textarea id="a{{ loop.index0 }}" name="answer_{{ loop.index0 }}" maxlength="3000">{{ answers[loop.index0] }}</textarea>
+  {% endfor %}
+  <label for="att">Precisa de decisão da liderança? (opcional)</label>
+  <input id="att" type="text" name="attention_item" maxlength="500" value="{{ attention }}" placeholder="Ex.: termos da renovação do cliente X até quinta">
+  <p class="muted">Seu texto entra no relatório com as suas palavras. Ninguém sênior vê nada antes da revisão do gestor.</p>
+  <button type="submit">Enviar atualização</button>
+</form>
+{% endif %}
+{% endblock %}

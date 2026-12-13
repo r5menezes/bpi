@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Contratos e pagamentos{% endblock %}
+{% block content %}
+<h1>Contratos e pagamentos</h1>
+<div class="muted">{{ user }} · o book só entra no painel depois da aprovação do gestor
+  · <a href="/w/{{ workspace_id }}/approvals">aprovações</a> · <a href="/w/{{ workspace_id }}/board">painel semanal</a></div>
+
+{% if ok %}<div class="card">{{ ok }}</div>{% endif %}
+{% if error %}<div class="card error">{{ error }}</div>{% endif %}
+
+<div class="card">
+  <h2>Enviar arquivo</h2>
+  <form method="post" action="/w/{{ workspace_id }}/receivables/import" enctype="multipart/form-data">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <label for="kind">Tipo de arquivo</label>
+    <select id="kind" name="kind">
+      <option value="receivables">Faturas a receber (CSV)</option>
+      <option value="contracts">Contratos (CSV)</option>
+    </select>
+    <label for="file">Arquivo CSV</label>
+    <input id="file" type="file" name="file" accept=".csv,text/csv" required>
+    <p class="muted">Colunas de faturas: número, sacado, vencimento, valor; opcionais: documento, pago,
+      data de pagamento. De contratos: fornecedor, descrição, fim, aviso em dias, valor, índice,
+      índice % e data do reajuste. Valor ambíguo (“1.234”) é recusado com o motivo, nunca adivinhado.</p>
+    <button type="submit">Importar</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Gerar book agora</h2>
+  <p class="muted">Todo dia útil a posição é calculada no horário configurado. Este botão abre a
+    rodada de hoje (e não repete a do dia).</p>
+  <form method="post" action="/w/{{ workspace_id }}/receivables/run">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <button type="submit">Calcular posição</button>
+  </form>
+</div>
+
+{% if not selected %}
+  <div class="card">Nenhuma posição aprovada ainda. O painel só muda quando o gestor aprova o book.</div>
+{% else %}
+  <form method="get" class="muted">
+    Posição de
+    <select name="run">
+      {% for r in runs %}
+        <option value="{{ r.period_start }}" {% if r.id == selected.id %}selected{% endif %}>
+          {{ r.period_start.strftime('%d/%m/%Y') }} (#{{ r.run_number }})</option>
+      {% endfor %}
+    </select>
+    <button class="secondary" type="submit">Ver</button>
+  </form>
+  {% include "_book.html" %}
+{% endif %}
+
+{% if ingests %}
+<h2>Arquivos importados</h2>
+{% for f in ingests %}
+  <div class="card">
+    <b>{{ f.filename }}</b> <span class="tag">{{ "faturas" if f.kind == "receivables" else "contratos" }}</span>
+    <span class="muted">· {{ f.rows_imported }} linha(s) importada(s)
+      {% if f.rows_rejected %}· {{ f.rows_rejected }} recusada(s){% endif %}
+      · {{ f.imported_label }}</span>
+  </div>
+{% endfor %}
+{% endif %}
+{% endblock %}

@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Painel semanal{% endblock %}
+{% block content %}
+{% if not selected %}
+  <div class="card">Nenhuma semana aprovada ainda. O painel só muda quando um gestor aprova uma semana.</div>
+{% else %}
+  {% set c = selected.content %}
+  <form method="get" class="muted">
+    Semana de
+    <select name="week">
+      {% for w in weeks %}
+        <option value="{{ w.period_start }}" {% if w.id == selected.id %}selected{% endif %}>{{ w.period_start.strftime('%d/%m/%Y') }} (#{{ w.run_number }})</option>
+      {% endfor %}
+    </select>
+    <!-- Sem handler inline: o CSP (sem unsafe-inline) bloquearia o onchange. -->
+    <button class="secondary" type="submit">Ver</button>
+  </form>
+
+  {% include "_book.html" %}
+{% endif %}
+{% endblock %}
