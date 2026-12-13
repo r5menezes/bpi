@@ -17,6 +17,8 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 
+from bpi.blueprints.contracts import service as contracts
+from bpi.blueprints.campaign import service as campaign
 from bpi.blueprints.weekly_report import logic as WL
 from bpi.blueprints.weekly_report import service as weekly
 from bpi.channels import connectors_from_env
@@ -26,7 +28,7 @@ from bpi.web import auth
 
 log = logging.getLogger("bpi.worker")
 
-HANDLERS = {**weekly.JOB_HANDLERS}
+HANDLERS = {**weekly.JOB_HANDLERS, **contracts.JOB_HANDLERS, **campaign.JOB_HANDLERS}
 
 
 def utcnow() -> datetime:
@@ -61,6 +63,10 @@ def tick_schedules(conn: psycopg.Connection, now: datetime) -> int:
             started += 1
         except Exception:  # noqa: BLE001
             log.exception("falha ao agendar workspace %s", r["workspace_id"])
+    try:
+        started += contracts.tick_schedules(conn, now)
+    except Exception:  # noqa: BLE001
+        log.exception("falha ao agendar contratos e pagamentos")
     return started
 
 

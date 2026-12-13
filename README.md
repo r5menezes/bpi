@@ -25,7 +25,10 @@ calcula (em código) e redige; nada sai para ninguém antes da aprovação do ge
 | Book (entrega final): achados com fonte, histórico e fluxo; vai anexo, abre sem login | ✅ testado |
 | Um lembrete ao gestor se a aprovação ficar pendente (padrão: 14:00 do dia da entrega) | ✅ testado |
 | Conectores de chat (WhatsApp, Slack, Teams...) | ⏳ interface pronta; falta implementar cada conector |
-| 3.5 Campanha · 3.3 Contratos e pagamentos · 3.4 Coleções · 3.2 Visão consolidada dos books para a diretoria · Grant Radar | ⏳ roadmap |
+| 3.3 Contratos e pagamentos | ✅ implementado e testado |
+| 3.5 Campanha | ✅ implementado e testado |
+| 3.4 Coleções · 3.2 Visão consolidada dos books para a diretoria · Grant Radar | ⏳ roadmap |
+| Chat interno como porta de entrada | ⏭ próxima sprint; desenho em `docs/gestao/mvp-chat.md` |
 
 ## Rodar localmente
 

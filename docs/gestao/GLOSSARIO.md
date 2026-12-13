@@ -24,3 +24,6 @@
 | **Dump / backup** | Cópia do banco num arquivo | Cópia de segurança dos livros fechados |
 | **Skill** | Receita escrita que o agente segue para uma tarefa | Procedimento operacional padrão (POP) |
 | **AGENTS.md** | Regras que todo agente de código deve seguir | Manual de políticas contábeis |
+| **Chat interno** | Conversa autenticada dentro do app, ligada ao workspace e ao histórico de ações | Mesa de atendimento interno com protocolo |
+| **PWA** | Site responsivo que pode ser instalado como app no celular | Uma agência acessível sem abrir uma nova filial física |
+| **Cartão de confirmação** | Campos extraídos da conversa que o usuário precisa confirmar antes de virar registro | Ordem de pagamento apresentada para conferência antes da liquidação |

@@ -6,7 +6,10 @@
 {% for w in items %}
   <div class="card">
     <b>{{ w.name }}</b> <span class="tag">{{ w.role }}</span>
-    <p><a href="/w/{{ w.workspace_id }}/board">Painel semanal</a> · <a href="/w/{{ w.workspace_id }}/approvals">Aprovações</a></p>
+    <p><a href="/w/{{ w.workspace_id }}/board">Painel semanal</a> ·
+       <a href="/w/{{ w.workspace_id }}/receivables">Contratos e pagamentos</a> ·
+       <a href="/w/{{ w.workspace_id }}/campaign">Campanha</a> ·
+       <a href="/w/{{ w.workspace_id }}/approvals">Aprovações</a></p>
   </div>
 {% else %}
   <div class="card muted">Você ainda não participa de nenhum workspace. Peça acesso a um administrador.</div>

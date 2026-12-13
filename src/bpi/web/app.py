@@ -28,12 +28,16 @@ from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
 import psycopg
-from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
 
+from bpi.blueprints.contracts import logic as contracts_logic
+from bpi.blueprints.contracts import service as contracts
+from bpi.blueprints.campaign import logic as campaign_logic
+from bpi.blueprints.campaign import service as campaign
 from bpi.blueprints.weekly_report import service as weekly
 from bpi.core import workspaces
 from bpi.core.workspaces import Forbidden
@@ -334,6 +338,118 @@ def board_page(request: Request, workspace_id: uuid.UUID, week: str | None = Non
 
 
 # ----------------------------------------------------------------------------
+# Contratos e pagamentos (blueprint 3.3)
+# ----------------------------------------------------------------------------
+@app.get("/w/{workspace_id}/receivables", response_class=HTMLResponse)
+def receivables_page(request: Request, workspace_id: uuid.UUID, run: str | None = None,
+                     identity: dict[str, object] = Depends(current_identity),
+                     conn: psycopg.Connection = Depends(get_conn)):
+    _require_member(conn, workspace_id, str(identity["email"]))
+    runs = contracts.board(conn, workspace_id)
+    selected = next((r for r in runs if run and str(r["period_start"]) == run),
+                    runs[0] if runs else None)
+    return templates.TemplateResponse(request, "receivables.html", {
+        "workspace_id": workspace_id,
+        "runs": runs,
+        "selected": selected,
+        "book": contracts.board_book(conn, workspace_id, runs, selected) if selected else None,
+        "ingests": contracts.latest_ingests(conn, workspace_id),
+        "ok": request.query_params.get("ok"),
+        "error": request.query_params.get("error"),
+        "csrf": identity.get("csrf") or "",
+        "user": identity["email"],
+    })
+
+
+@app.post("/w/{workspace_id}/receivables/import")
+async def receivables_import(workspace_id: uuid.UUID, kind: str = Form(...),
+                             file: UploadFile = File(...),
+                             csrf: str = Form(default="", alias="_csrf"),
+                             identity: dict[str, object] = Depends(current_identity),
+                             conn: psycopg.Connection = Depends(get_conn)):
+    require_csrf(identity, csrf)
+    user = str(identity["email"])
+    _require_member(conn, workspace_id, user)
+    content = await file.read()
+    try:
+        summary = await run_in_threadpool(
+            contracts.ingest, conn, workspace_id, kind, file.filename or "arquivo.csv", content, user)
+    except ValueError as exc:
+        return RedirectResponse(f"/w/{workspace_id}/receivables?error={quote(str(exc))}", status_code=303)
+    if summary["duplicate"]:
+        msg = "Este arquivo já foi importado; nada foi duplicado."
+    else:
+        msg = (f"{summary['rows_imported']} linha(s) importada(s)"
+               f"{f'; {summary['rows_rejected']} recusada(s)' if summary['rows_rejected'] else ''}.")
+    return RedirectResponse(f"/w/{workspace_id}/receivables?ok={quote(msg)}", status_code=303)
+
+
+@app.post("/w/{workspace_id}/receivables/run")
+def receivables_run(workspace_id: uuid.UUID, csrf: str = Form(default="", alias="_csrf"),
+                    identity: dict[str, object] = Depends(current_identity),
+                    conn: psycopg.Connection = Depends(get_conn)):
+    require_csrf(identity, csrf)
+    _require_member(conn, workspace_id, str(identity["email"]))
+    try:
+        contracts.run_now(conn, workspace_id, now_utc())
+    except contracts.NotFound as exc:
+        return RedirectResponse(f"/w/{workspace_id}/receivables?error={quote(str(exc))}", status_code=303)
+    except contracts.InvalidState as exc:
+        return RedirectResponse(f"/w/{workspace_id}/receivables?error={quote(str(exc))}", status_code=303)
+    return RedirectResponse(f"/w/{workspace_id}/receivables?ok=Posição+calculada.", status_code=303)
+
+
+# ----------------------------------------------------------------------------
+# Campanha (blueprint 3.5)
+# ----------------------------------------------------------------------------
+@app.get("/w/{workspace_id}/campaign", response_class=HTMLResponse)
+def campaign_page(request: Request, workspace_id: uuid.UUID,
+                  identity: dict[str, object] = Depends(current_identity),
+                  conn: psycopg.Connection = Depends(get_conn)):
+    _require_member(conn, workspace_id, str(identity["email"]))
+    runs = campaign.board(conn, workspace_id)
+    return templates.TemplateResponse(request, "campaign.html", {
+        "workspace_id": workspace_id, "runs": runs,
+        "csrf": identity.get("csrf") or "", "user": identity["email"],
+        "ok": request.query_params.get("ok"), "error": request.query_params.get("error"),
+    })
+
+
+@app.post("/w/{workspace_id}/campaign/import")
+async def campaign_import(workspace_id: uuid.UUID, channel: str = Form(...),
+                           file: UploadFile = File(...),
+                           csrf: str = Form(default="", alias="_csrf"),
+                           identity: dict[str, object] = Depends(current_identity),
+                           conn: psycopg.Connection = Depends(get_conn)):
+    require_csrf(identity, csrf)
+    user = str(identity["email"])
+    _require_member(conn, workspace_id, user)
+    try:
+        summary = await run_in_threadpool(
+            campaign.ingest, conn, workspace_id, channel, file.filename or "export.csv",
+            await file.read(), user)
+    except ValueError as exc:
+        return RedirectResponse(f"/w/{workspace_id}/campaign?error={quote(str(exc))}", status_code=303)
+    msg = "Este arquivo já foi importado; nada foi duplicado." if summary["duplicate"] else (
+        f"{summary['rows_imported']} linha(s) importada(s)"
+        f"{f'; {summary['rows_rejected']} recusada(s)' if summary['rows_rejected'] else ''}.")
+    return RedirectResponse(f"/w/{workspace_id}/campaign?ok={quote(msg)}", status_code=303)
+
+
+@app.post("/w/{workspace_id}/campaign/run")
+def campaign_run(workspace_id: uuid.UUID, csrf: str = Form(default="", alias="_csrf"),
+                 identity: dict[str, object] = Depends(current_identity),
+                 conn: psycopg.Connection = Depends(get_conn)):
+    require_csrf(identity, csrf)
+    _require_member(conn, workspace_id, str(identity["email"]))
+    try:
+        campaign.run_now(conn, workspace_id, now_utc())
+    except (campaign.NotFound, campaign.InvalidState, ValueError) as exc:
+        return RedirectResponse(f"/w/{workspace_id}/campaign?error={quote(str(exc))}", status_code=303)
+    return RedirectResponse(f"/w/{workspace_id}/campaign?ok=Book+calculado.", status_code=303)
+
+
+# ----------------------------------------------------------------------------
 # Aprovações (login + vínculo com o workspace)
 # ----------------------------------------------------------------------------
 def _workspace_tz(conn: psycopg.Connection, workspace_id: uuid.UUID) -> str:
@@ -349,6 +465,9 @@ def approvals_page(request: Request, workspace_id: uuid.UUID,
     _require_member(conn, workspace_id, str(identity["email"]))
     return templates.TemplateResponse(request, "approvals.html", {
         "items": weekly.pending_approvals(conn, workspace_id),
+        "deals_items": contracts.pending_approvals(conn, workspace_id),
+        "campaign_items": campaign.pending_approvals(conn, workspace_id),
+        "brl": contracts_logic.brl,
         "scheduled": weekly.scheduled_publications(conn, workspace_id),
         "revisions": weekly.in_revision(conn, workspace_id),
         "tz": _workspace_tz(conn, workspace_id),
@@ -370,17 +489,34 @@ def approvals_decide(workspace_id: uuid.UUID, approval_id: uuid.UUID, decision: 
     _require_member(conn, workspace_id, user)
     if decision not in ("approve", "reject"):
         raise HTTPException(400, "Decisão inválida.")
+    with workspace_tx(conn, workspace_id):
+        appr = conn.execute("select action from approval_request where id = %s",
+                            (approval_id,)).fetchone()
+    if appr is None:
+        raise HTTPException(404, "Aprovação não encontrada.")
     try:
-        outcome = weekly.decide(conn, workspace_id, approval_id, user, decision == "approve", now_utc(),
-                                comment or None, return_to=return_to)
+        if appr["action"] == contracts_logic.ACTION_SEND:
+            outcome = contracts.decide(conn, workspace_id, approval_id, user, decision == "approve",
+                                       now_utc(), comment or None)
+        elif appr["action"] == campaign_logic.ACTION_SEND:
+            outcome = campaign.decide(conn, workspace_id, approval_id, user, decision == "approve",
+                                      now_utc(), comment or None)
+        else:
+            outcome = weekly.decide(conn, workspace_id, approval_id, user, decision == "approve", now_utc(),
+                                    comment or None, return_to=return_to)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Forbidden as exc:
         raise HTTPException(403, str(exc))
-    except weekly.NotFound as exc:
+    except (weekly.NotFound, contracts.NotFound) as exc:
         raise HTTPException(404, str(exc))
-    except weekly.InvalidState as exc:
+    except (weekly.InvalidState, contracts.InvalidState) as exc:
         raise HTTPException(409, str(exc))
-    # Publicado agora → painel; agendado ou devolvido → aprovações (mostra o estado).
-    target = "board" if outcome == weekly.PUBLISHED else "approvals"
+    # Publicado agora → painel da área; agendado, devolvido ou recusado → aprovações.
+    if appr["action"] == contracts_logic.ACTION_SEND:
+        target = "receivables" if outcome == contracts.PUBLISHED else "approvals"
+    elif appr["action"] == campaign_logic.ACTION_SEND:
+        target = "campaign" if outcome == campaign.PUBLISHED else "approvals"
+    else:
+        target = "board" if outcome == weekly.PUBLISHED else "approvals"
     return RedirectResponse(f"/w/{workspace_id}/{target}", status_code=303)
